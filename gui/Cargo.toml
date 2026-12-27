@@ -1,0 +1,8 @@
+[package]
+name = "openhop-blood-gui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "cd69aad3c697b6241ca3e2bcae12cf91f8bb2939", default-features = true }

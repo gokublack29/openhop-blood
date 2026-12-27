@@ -7,3 +7,5 @@
 *.o
 *.obj
 /openhop_blood
+gui/target/
+gui/*.png
