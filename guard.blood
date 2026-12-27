@@ -1,0 +1,133 @@
+namespace openhop_blood
+
+pub const MADE_UP_WAIT_MIN_MS: u64 = 3_600_000
+pub const MADE_UP_WAIT_MAX_MS: u64 = 4_500_000
+pub const BACKOFF_BASE_SECONDS: u64 = 120
+pub const BACKOFF_MAX_SECONDS: u64 = 1800
+pub const FAILED_HOPS_MAX: u64 = 8
+pub const TOR_EARLY_AT: u64 = 6
+pub const TOR_AUTO_TRIES: u64 = 5
+
+pub const LIMIT_NOTE_EN: str = "free limit reached on this address (openhop)"
+pub const LIMIT_NOTE_ES: str = "límite gratis alcanzado en esta dirección (openhop)"
+
+pub fn is_free_limit(err_type: str, err_message: str) -> bool {
+    if err_type == "provider.free-limit" {
+        return true
+    }
+    if err_type == "provider.quota" {
+        let low = err_message
+        return low.contains(LIMIT_NOTE_EN) || low.contains(LIMIT_NOTE_ES) || low.contains("openhop")
+    }
+    false
+}
+
+pub fn free_limit_wait_seconds(retry_after_ms: u64) -> u64 {
+    if retry_after_ms == 0 {
+        return 0
+    }
+    if retry_after_ms >= MADE_UP_WAIT_MIN_MS && retry_after_ms <= MADE_UP_WAIT_MAX_MS {
+        return 0
+    }
+    retry_after_ms / 1000
+}
+
+pub fn backoff_seconds(failures: u64) -> u64 {
+    if failures == 0 {
+        return 0
+    }
+    let shift = if failures > 5 { 5 } else { failures - 1 }
+    let wait = BACKOFF_BASE_SECONDS << shift
+    if wait > BACKOFF_MAX_SECONDS { BACKOFF_MAX_SECONDS } else { wait }
+}
+
+@derive(std.Eq, std.Json)
+pub struct GuardState {
+    pub failed_hops: u64 = 0,
+    pub failed_kind: str = "warp",
+    pub last_hop: u64 = 0,
+    pub last_ok_hop: u64 = 0,
+    pub backoff_until: u64 = 0,
+    pub dirty: bool = false,
+}
+
+pub fn guard_kind(mode: EgressMode) -> str {
+    match mode {
+        .Warp => "warp"
+        .Tor => "tor"
+        .Custom => "custom"
+        .Vpn => "vpn"
+    }
+}
+
+pub fn new_guard_state() -> GuardState {
+    GuardState {
+        failed_hops: 0,
+        failed_kind: "warp",
+        last_hop: 0,
+        last_ok_hop: 0,
+        backoff_until: 0,
+        dirty: false,
+    }
+}
+
+pub fn sync_mode(mut state: GuardState, mode: EgressMode) {
+    let kind = guard_kind(mode)
+    if state.failed_kind != kind {
+        state.failed_kind = kind
+        state.failed_hops = 0
+        state.backoff_until = 0
+        state.dirty = true
+    }
+}
+
+pub fn note_wall(mut state: GuardState, mode: EgressMode, now_s: u64) -> bool {
+    sync_mode(mut state, mode)
+    state.failed_hops += 1
+    let max_hops = match mode {
+        .Tor => TOR_AUTO_TRIES
+        _ => FAILED_HOPS_MAX
+    }
+    if state.failed_hops >= max_hops {
+        state.backoff_until = now_s + backoff_seconds(state.failed_hops - max_hops + 1)
+    }
+    state.dirty = true
+    now_s < state.backoff_until
+}
+
+pub fn mark_saved(mut state: GuardState) {
+    state.dirty = false
+}
+
+pub fn save_guard_if_dirty(path: str, mut state: GuardState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !state.dirty {
+        return
+    }
+    let encoded = std.json.encode(state)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))?
+    state.dirty = false
+}
+
+test "ignores randomized 60-75 min retryAfterMs" {
+    assert free_limit_wait_seconds(3_600_000) == 0
+    assert free_limit_wait_seconds(4_200_000) == 0
+    assert free_limit_wait_seconds(4_500_000) == 0
+    assert free_limit_wait_seconds(120_000) == 120
+    assert free_limit_wait_seconds(9_000_000) == 9000
+}
+
+test "is_free_limit detects direct and rewritten errors" {
+    assert is_free_limit("provider.free-limit", "")
+    assert is_free_limit("provider.quota", LIMIT_NOTE_EN)
+    assert is_free_limit("provider.quota", LIMIT_NOTE_ES)
+    assert !is_free_limit("provider.quota", "billing error")
+}
+
+test "guard skips disk write when clean and resets on mode change" {
+    let s = new_guard_state()
+    assert !s.dirty
+    let paused = note_wall(mut s, .Tor, 1000)
+    assert !paused && s.dirty && s.failed_hops == 1
+    sync_mode(mut s, .Warp)
+    assert s.failed_hops == 0 && s.failed_kind == "warp" && s.backoff_until == 0
+}

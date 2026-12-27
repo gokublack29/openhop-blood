@@ -1,0 +1,180 @@
+namespace openhop_blood
+
+@derive(std.Eq)
+pub struct ParsedRequest {
+    pub method: str,
+    pub target: str,
+    pub proto: str,
+    pub host: str,
+    pub port: u64,
+    pub content_length: u64,
+}
+
+@derive(Copy, std.Eq)
+pub enum RequestError {
+    Empty,
+    MalformedRequestLine,
+    BadPort,
+    BadContentLength,
+    MissingHost,
+}
+
+pub fn is_opencode_host(host: str) -> bool {
+    let h = host.trim().replace("[", "").replace("]", "")
+    h == "opencode.ai"
+        || h == "www.opencode.ai"
+        || h == "api.opencode.ai"
+        || h == "inference.opencode.ai"
+        || h == "opencode.com"
+        || h == "www.opencode.com"
+        || h == "api.opencode.com"
+        || h.ends_with(".opencode.ai")
+        || h.ends_with(".opencode.com")
+}
+
+pub fn parse_http_head(raw: str) -> ParsedRequest fails { RequestError } {
+    let lines = raw.lines()
+    if lines.is_empty() {
+        fail .Empty
+    }
+    let first = lines[0].trim()
+    if first.is_empty() {
+        fail .Empty
+    }
+    let parts = first.split(" ")
+    if parts.len() < 3 {
+        fail .MalformedRequestLine
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let proto = parts[2].clone()
+    let content_length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            break
+        }
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let colon = line.find(":") catch { _ => fail .BadContentLength }
+            let val_s = line[(colon + 1)..line.len()].trim()
+            content_length = std.num.parse_u64(val_s) catch { _ => fail .BadContentLength }
+        }
+    }
+    if method == "CONNECT" {
+        if !target.contains(":") {
+            return ParsedRequest {
+                method: method,
+                target: target.clone(),
+                proto: proto,
+                host: target,
+                port: 443,
+                content_length: content_length,
+            }
+        }
+        let colon = target.find(":") catch { _ => fail .BadPort }
+        let host = target[0..colon].clone()
+        let port = std.num.parse_u64(target[(colon + 1)..target.len()].trim()) catch { _ => fail .BadPort }
+        if host.is_empty() || port == 0 || port >= 65536 {
+            fail .BadPort
+        }
+        return ParsedRequest {
+            method: method,
+            target: target,
+            proto: proto,
+            host: host,
+            port: port,
+            content_length: content_length,
+        }
+    }
+    if target.is_empty() {
+        fail .MissingHost
+    }
+    let rest = if target.contains("://") {
+        let sep = target.find("://") catch { _ => fail .MissingHost }
+        target[(sep + 3)..target.len()].clone()
+    } else {
+        target.clone()
+    }
+    let host_part = if rest.contains("/") {
+        let slash = rest.find("/") catch { _ => fail .MissingHost }
+        rest[0..slash].clone()
+    } else {
+        rest.clone()
+    }
+    if host_part.is_empty() {
+        fail .MissingHost
+    }
+    if host_part.contains(":") {
+        let colon = host_part.find(":") catch { _ => fail .BadPort }
+        let host = host_part[0..colon].clone()
+        let port = std.num.parse_u64(host_part[(colon + 1)..host_part.len()].trim()) catch { _ => fail .BadPort }
+        if host.is_empty() || port == 0 || port >= 65536 {
+            fail .BadPort
+        }
+        return ParsedRequest {
+            method: method,
+            target: target,
+            proto: proto,
+            host: host,
+            port: port,
+            content_length: content_length,
+        }
+    }
+    let default_port: u64 = if target.starts_with("https://") { 443 } else { 80 }
+    ParsedRequest {
+        method: method,
+        target: target,
+        proto: proto,
+        host: host_part,
+        port: default_port,
+        content_length: content_length,
+    }
+}
+
+pub fn build_error_response(code: u64, reason: str) -> str {
+    "HTTP/1.1 ${code} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+}
+
+pub fn build_connect_request(host: str, port: u64, auth_header: Option<str>) -> str {
+    let auth = match auth_header {
+        .Some(v) if !v.is_empty() => "Proxy-Authorization: Basic ${v}\r\n"
+        _ => ""
+    }
+    "CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}Proxy-Connection: Keep-Alive\r\n\r\n"
+}
+
+pub fn route_budget_ms(cfg: EgressConfig) -> u64 {
+    match cfg.mode {
+        .Warp => WARP_CONNECT_TIMEOUT_MS * WARP_RETRY_COUNT
+        .Tor => 10_000
+        .Custom => MAX_CUSTOM_TRIES * (CUSTOM_SOCKS_TIMEOUT_MS + CUSTOM_HTTP_TIMEOUT_MS)
+        .Vpn => 8_000
+    }
+}
+
+test "parse_http_head parses CONNECT and rejects bad Content-Length" {
+    let ok = parse_http_head("CONNECT api.opencode.ai:443 HTTP/1.1\r\nHost: api.opencode.ai:443\r\n\r\n")?
+    assert ok.host == "api.opencode.ai" && ok.port == 443 && is_opencode_host(ok.host)
+    let bad = try {
+        let _ = parse_http_head("POST http://example.com/ HTTP/1.1\r\nContent-Length: nope\r\n\r\n")?
+        false
+    } catch {
+        RequestError.BadContentLength => true
+        RequestError.Empty => false
+        RequestError.MalformedRequestLine => false
+        RequestError.BadPort => false
+        RequestError.MissingHost => false
+    }
+    assert bad
+}
+
+test "route budgets stay bounded well below 90s python hang" {
+    let cfg = EgressConfig {
+        mode: .Custom,
+        warp_scope: .Isolated,
+        custom_proxy: "127.0.0.1:10808",
+        custom_type: "socks5",
+        vpn_id: .None,
+    }
+    assert route_budget_ms(cfg) <= 15_000
+}

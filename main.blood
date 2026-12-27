@@ -1,0 +1,54 @@
+namespace openhop_blood
+
+pub fn usage() -> str {
+    "openhop-blood 0.1.0\ncommands:\n  status                 show default proxy ports and bounded retry budgets\n  proxy-parse <spec>     parse a proxy entry without printing password\n  route-check <host>     check if host is pinned for OpenCode protection\n  check-limit <t> <ms>   classify a free-limit error and real wait seconds\n"
+}
+
+pub fn format_status() -> str {
+    let cfg = default_config()
+    let mode = mode_name(cfg.mode)
+    let budget = route_budget_ms(cfg)
+    "openhop-blood 0.1.0 | mode=${mode} | proxy=127.0.0.1:${SERVICE_PROXY_PORT} | warp=127.0.0.1:${WARP_PROXY_PORT} | extras=127.0.0.1:${EXTRAS_PORT} | max_route_budget=${budget}ms\n"
+}
+
+pub fn run_cli(args: Vec<str>) -> str {
+    if args.is_empty() {
+        return format_status()
+    }
+    let cmd = args[0]
+    if cmd == "status" {
+        return format_status()
+    }
+    if cmd == "proxy-parse" && args.len() >= 2 {
+        return match parse_proxy_item(args[1]) {
+            .Some(entry) => "ok ${proxy_label(entry)} scheme=${entry.scheme} auth=${!entry.user.is_empty()}\n"
+            .None => "invalid proxy\n"
+        }
+    }
+    if cmd == "route-check" && args.len() >= 2 {
+        let pinned = is_opencode_host(args[1])
+        return "host=${args[1]} opencode_pinned=${pinned}\n"
+    }
+    if cmd == "check-limit" && args.len() >= 3 {
+        let ms = std.num.parse_u64(args[2]) catch { _ => 0 }
+        let limited = is_free_limit(args[1], "")
+        let wait_s = free_limit_wait_seconds(ms)
+        return "limited=${limited} real_wait_seconds=${wait_s}\n"
+    }
+    "openhop-blood 0.1.0\ncommands: status | proxy-parse <spec> | route-check <host> | check-limit <type> <ms>\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let out = run_cli(std.os.args())
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+        0
+    }
+}
+
+test "cli status and route-check work" {
+    assert run_cli(["status"]).contains("41987")
+    assert run_cli(["route-check", "api.opencode.ai"]).contains("opencode_pinned=true")
+    assert run_cli(["proxy-parse", "alice:secret@127.0.0.1:1080"]).contains("127.0.0.1:1080")
+    assert !run_cli(["proxy-parse", "alice:secret@127.0.0.1:1080"]).contains("secret")
+}

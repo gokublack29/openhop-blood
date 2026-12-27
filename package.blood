@@ -1,0 +1,5 @@
+Package {
+    name: "openhop_blood"
+    version: "0.1.0"
+    entry: "openhop_blood.main"
+}

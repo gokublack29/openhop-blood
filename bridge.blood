@@ -1,0 +1,157 @@
+namespace openhop_blood
+
+pub const HOLD_ALIVE_SECONDS: u64 = 15
+pub const HOLD_MAX_SECONDS: u64 = 3 * 3600
+
+@derive(Copy, std.Eq, std.Json)
+pub enum HoldAction {
+    Wait,
+    Go,
+    Stop,
+}
+
+@derive(std.Eq, std.Json)
+pub struct HoldEntry {
+    pub since: u64,
+    pub beat: u64,
+    pub first: u64,
+    pub attempt: u64,
+    pub stopped: bool = false,
+}
+
+@derive(std.Eq, std.Json)
+pub struct BridgeState {
+    pub holds: Map<str, HoldEntry>,
+    pub go_at: Map<str, u64>,
+    pub stopped: Map<str, u64>,
+}
+
+pub fn new_bridge() -> BridgeState {
+    BridgeState {
+        holds: Map.new(),
+        go_at: Map.new(),
+        stopped: Map.new(),
+    }
+}
+
+pub fn valid_session_id(sid: str) -> bool {
+    if !sid.starts_with("ses_") {
+        return false
+    }
+    let body_len = sid.len() - 4
+    if body_len < 6 || body_len > 60 {
+        return false
+    }
+    for i in 4..sid.len() {
+        let b = sid.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let upper = b >= 65u8 && b <= 90u8
+        let lower = b >= 97u8 && b <= 122u8
+        if !digit && !upper && !lower {
+            return false
+        }
+    }
+    true
+}
+
+pub fn poll(mut st: BridgeState, sid: str, attempt: u64, now_s: u64, can_help: bool) -> HoldAction {
+    if !valid_session_id(sid) || !can_help {
+        return .Stop
+    }
+    let existing = st.holds.lookup(sid)
+    let entry = match existing {
+        .Some(h) if h.attempt == attempt && now_s <= h.beat + HOLD_ALIVE_SECONDS => h
+        _ => {
+            let _ = st.stopped.remove(sid)
+            let fresh = HoldEntry { since: now_s, beat: now_s, first: now_s, attempt: attempt, stopped: false }
+            st.holds.insert(sid.clone(), fresh)
+            return .Wait
+        }
+    }
+    if entry.stopped || now_s > entry.first + HOLD_MAX_SECONDS {
+        let _ = st.holds.remove(sid)
+        return .Stop
+    }
+    if st.go_at.lookup(sid) is .Some(ts) && ts >= entry.since {
+        let _ = st.holds.remove(sid)
+        return .Go
+    }
+    if now_s >= entry.beat + 4 {
+        let updated = HoldEntry {
+            since: entry.since,
+            beat: now_s,
+            first: entry.first,
+            attempt: entry.attempt,
+            stopped: entry.stopped,
+        }
+        st.holds.insert(sid.clone(), updated)
+    }
+    .Wait
+}
+
+pub fn stop_hold(mut st: BridgeState, sid: str, now_s: u64, ended: bool) {
+    let .Some(h) = st.holds.lookup(sid) else {
+        return
+    }
+    st.stopped.insert(sid.clone(), now_s)
+    if ended {
+        let _ = st.holds.remove(sid)
+    } else {
+        let updated = HoldEntry {
+            since: h.since,
+            beat: h.beat,
+            first: h.first,
+            attempt: h.attempt,
+            stopped: true,
+        }
+        st.holds.insert(sid.clone(), updated)
+    }
+}
+
+pub fn let_go(mut st: BridgeState, sids: Vec<str>, now_s: u64) -> Vec<str> {
+    let released: Vec<str> = []
+    for sid in sids {
+        if st.holds.lookup(sid) is .Some(h) {
+            if now_s <= h.beat + HOLD_ALIVE_SECONDS + 5 {
+                st.go_at.insert(sid.clone(), now_s)
+                released.push(sid.clone())
+            }
+        }
+    }
+    released
+}
+
+pub fn action_name(a: HoldAction) -> str {
+    match a {
+        .Wait => "wait"
+        .Go => "go"
+        .Stop => "stop"
+    }
+}
+
+pub fn save_bridge_locked(path: str, st: BridgeState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock_path = "${path}.lock"
+    let encoded = std.json.encode(st)
+    std.sys.Fs.with_lock(lock_path, .Exclusive) {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))?
+    }?
+}
+
+test "bridge validates session id and wait/go lifecycle" {
+    assert valid_session_id("ses_abc12345")
+    assert !valid_session_id("bad_id")
+    assert !valid_session_id("ses_1")
+    let st = new_bridge()
+    assert poll(mut st, "ses_abc12345", 1, 100, true) == .Wait
+    assert poll(mut st, "ses_abc12345", 1, 102, true) == .Wait
+    let released = let_go(mut st, ["ses_abc12345"], 103)
+    assert released.len() == 1
+    assert poll(mut st, "ses_abc12345", 1, 104, true) == .Go
+}
+
+test "bridge stop_hold cancels waiting chat" {
+    let st = new_bridge()
+    assert poll(mut st, "ses_xyz98765", 0, 200, true) == .Wait
+    stop_hold(mut st, "ses_xyz98765", 201, false)
+    assert poll(mut st, "ses_xyz98765", 0, 202, true) == .Stop
+}

@@ -1,0 +1,245 @@
+namespace openhop_blood
+
+pub const SERVICE_PROXY_PORT: u64 = 41987
+pub const WARP_PROXY_PORT: u64 = 40000
+pub const EXTRAS_PORT: u64 = 41993
+pub const WIREPROXY_PORT: u64 = 40110
+pub const MAX_PROXIES: u64 = 5000
+pub const MAX_CUSTOM_TRIES: u64 = 3
+pub const CUSTOM_SOCKS_TIMEOUT_MS: u64 = 2500
+pub const CUSTOM_HTTP_TIMEOUT_MS: u64 = 2500
+pub const WARP_CONNECT_TIMEOUT_MS: u64 = 4000
+pub const WARP_RETRY_COUNT: u64 = 2
+
+@derive(Copy, std.Eq, std.Json)
+pub enum EgressMode {
+    Warp,
+    Tor,
+    Custom,
+    Vpn,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum WarpScope {
+    Isolated,
+    Tun,
+}
+
+@derive(std.Eq, std.Json)
+pub struct EgressConfig {
+    pub mode: EgressMode = .Warp,
+    pub warp_scope: WarpScope = .Isolated,
+    pub custom_proxy: str = "127.0.0.1:10808",
+    pub custom_type: str = "socks5",
+    @std.Json(omit_empty: true)
+    pub vpn_id: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub struct ProxyEntry {
+    pub host: str,
+    pub port: u64,
+    pub user: str,
+    pub password: str,
+    pub scheme: str,
+}
+
+pub fn default_config() -> EgressConfig {
+    EgressConfig {
+        mode: .Warp,
+        warp_scope: .Isolated,
+        custom_proxy: "127.0.0.1:10808",
+        custom_type: "socks5",
+        vpn_id: .None,
+    }
+}
+
+pub fn mode_name(m: EgressMode) -> str {
+    match m {
+        .Warp => "warp"
+        .Tor => "tor"
+        .Custom => "custom"
+        .Vpn => "vpn"
+    }
+}
+
+priv fn normalize_scheme(raw: str) -> str {
+    let s = raw.trim()
+    if s == "socks5" || s == "socks5h" || s == "socks" || s == "SOCKS5" {
+        "socks5"
+    } else if s == "http" || s == "https" || s == "HTTP" || s == "HTTPS" {
+        "http"
+    } else {
+        ""
+    }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_port(s: str) -> Option<u64> {
+    if !is_all_digits(s) {
+        return .None
+    }
+    let p = std.num.parse_u64(s) catch { _ => return .None }
+    if p > 0 && p < 65536 {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+priv fn last_colon(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 58u8 {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn parse_entry(host: str, port_s: str, user: str, password: str, scheme: str) -> Option<ProxyEntry> {
+    let h = host.trim()
+    if h.is_empty() {
+        return .None
+    }
+    let .Some(port) = parse_port(port_s.trim()) else {
+        return .None
+    }
+    .Some(ProxyEntry { host: h, port: port, user: user.clone(), password: password.clone(), scheme: scheme.clone() })
+}
+
+pub fn parse_proxy_item(raw: str) -> Option<ProxyEntry> {
+    let clean = raw.trim()
+    if clean.is_empty() || clean.starts_with("#") {
+        return .None
+    }
+    let scheme: str = ""
+    let rest = clean.clone()
+    if clean.contains("://") {
+        let sep = clean.find("://") catch { _ => return .None }
+        let norm = normalize_scheme(clean[0..sep])
+        if norm.is_empty() {
+            return .None
+        }
+        scheme = norm
+        rest = clean[(sep + 3)..clean.len()].clone()
+    }
+    if rest.ends_with("/") {
+        rest = rest[0..(rest.len() - 1)].clone()
+    }
+    let user: str = ""
+    let password: str = ""
+    if rest.contains("@") {
+        let at_idx = rest.find("@") catch { _ => return .None }
+        let creds = rest[0..at_idx].clone()
+        rest = rest[(at_idx + 1)..rest.len()].clone()
+        if creds.contains(":") {
+            let c_idx = creds.find(":") catch { _ => return .None }
+            user = creds[0..c_idx].clone()
+            password = creds[(c_idx + 1)..creds.len()].clone()
+        } else {
+            user = creds.clone()
+        }
+    }
+    if rest.starts_with("[") {
+        let close = rest.find("]") catch { _ => return .None }
+        let host = rest[1..close].clone()
+        let tail = rest[(close + 1)..rest.len()].clone()
+        let port_s = if tail.starts_with(":") { tail[1..tail.len()].clone() } else { tail }
+        return parse_entry(host, port_s, user, password, scheme)
+    }
+    let parts = rest.split(":")
+    if parts.len() == 1 {
+        return parse_entry("127.0.0.1", parts[0], user, password, scheme)
+    }
+    if parts.len() == 2 {
+        return parse_entry(parts[0], parts[1], user, password, scheme)
+    }
+    if parts.len() >= 4 && !rest.contains("::") && user.is_empty() {
+        let p1_ok = parse_port(parts[1]).is_some()
+        if p1_ok {
+            let pw_parts: Vec<str> = []
+            for i in 3..parts.len() {
+                pw_parts.push(parts[i].clone())
+            }
+            return parse_entry(parts[0], parts[1], parts[2].clone(), std.text.join(pw_parts, ":"), scheme)
+        }
+        let n = parts.len()
+        let pw_parts: Vec<str> = []
+        for i in 1..(n - 2) {
+            pw_parts.push(parts[i].clone())
+        }
+        return parse_entry(parts[n - 2], parts[n - 1], parts[0].clone(), std.text.join(pw_parts, ":"), scheme)
+    }
+    let .Some(colon) = last_colon(rest) else {
+        return .None
+    }
+    parse_entry(rest[0..colon], rest[(colon + 1)..rest.len()], user, password, scheme)
+}
+
+pub fn proxy_label(entry: ProxyEntry) -> str {
+    if entry.host.contains(":") {
+        "[${entry.host}]:${entry.port}"
+    } else {
+        "${entry.host}:${entry.port}"
+    }
+}
+
+pub fn has_valid_proxy(raw: str) -> bool {
+    let lines = raw.replace(",", "\n").replace(";", "\n").replace(" ", "\n").lines()
+    for line in lines {
+        if parse_proxy_item(line).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_proxy_entries(raw: str) -> Vec<ProxyEntry> {
+    let out: Vec<ProxyEntry> = []
+    let lines = raw.replace(",", "\n").replace(";", "\n").replace(" ", "\n").lines()
+    for line in lines {
+        if out.len() >= MAX_PROXIES {
+            break
+        }
+        if parse_proxy_item(line) is .Some(entry) {
+            out.push(entry)
+        }
+    }
+    if out.is_empty() {
+        out.push(ProxyEntry { host: "127.0.0.1", port: 10808, user: "", password: "", scheme: "" })
+    }
+    out
+}
+
+test "parse_proxy_item supports common formats" {
+    let .Some(a) = parse_proxy_item("127.0.0.1:8080") else { assert false }
+    assert a.host == "127.0.0.1" && a.port == 8080 && a.user == ""
+    let .Some(b) = parse_proxy_item("socks5://alice:secret@proxy.example:1080") else { assert false }
+    assert b.scheme == "socks5" && b.user == "alice" && b.password == "secret" && b.port == 1080
+    let .Some(c) = parse_proxy_item("10.0.0.1:3128:bob:pw:with:colon") else { assert false }
+    assert c.host == "10.0.0.1" && c.port == 3128 && c.user == "bob" && c.password == "pw:with:colon"
+    let .Some(d) = parse_proxy_item("[::1]:9050") else { assert false }
+    assert d.host == "::1" && d.port == 9050
+    assert proxy_label(d) == "[::1]:9050"
+    assert !has_valid_proxy("not-a-proxy")
+}
+
+test "EgressConfig json round trip" {
+    let cfg = default_config()
+    let enc = std.json.encode(cfg)
+    let dec = std.json.decode<EgressConfig>(enc)?
+    assert dec.mode == .Warp && dec.warp_scope == .Isolated
+}
