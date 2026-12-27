@@ -1,0 +1,125 @@
+namespace openhop_blood
+
+@derive(Copy, std.Eq)
+pub enum SocksError {
+    BadHost,
+    HandshakeFailed,
+    AuthFailed,
+    ConnectRejected,
+}
+
+pub fn socks5_build_greeting(has_auth: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if has_auth {
+        out.push_byte(5u8)
+        out.push_byte(2u8)
+        out.push_byte(0u8)
+        out.push_byte(2u8)
+    } else {
+        out.push_byte(5u8)
+        out.push_byte(1u8)
+        out.push_byte(0u8)
+    }
+    out
+}
+
+pub fn socks5_build_auth(user: str, password: str) -> std.bytes.Bytes fails { SocksError } {
+    if user.len() > 255 || password.len() > 255 {
+        fail .AuthFailed
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8)
+    out.push_byte(user.len().to_u8())
+    out.push_str(user)
+    out.push_byte(password.len().to_u8())
+    out.push_str(password)
+    out
+}
+
+pub fn socks5_build_connect(host: str, port: u64) -> std.bytes.Bytes fails { SocksError } {
+    if host.is_empty() || host.len() > 255 || port == 0 || port >= 65536 {
+        fail .BadHost
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(5u8)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(3u8)
+    out.push_byte(host.len().to_u8())
+    out.push_str(host)
+    out.push_u16_be(port.to_u16())
+    out
+}
+
+pub fn socks5_open_tunnel(
+    proxy_host: str,
+    proxy_port: u64,
+    dest_host: str,
+    dest_port: u64,
+    user: str,
+    password: str,
+    timeout_ms: u64,
+) -> Socket needs { Winsock } fails { NetError, SocksError } {
+    let sock = net_connect(proxy_host, proxy_port, timeout_ms)?
+    let has_auth = !user.is_empty()
+    let greeting = socks5_build_greeting(has_auth)
+    net_send_all(sock, greeting.view_of()) catch {
+        NetError.InitFailed => { net_close(sock); fail .InitFailed }
+        NetError.BindFailed => { net_close(sock); fail .BindFailed }
+        NetError.AcceptFailed => { net_close(sock); fail .AcceptFailed }
+        NetError.ConnectFailed => { net_close(sock); fail .ConnectFailed }
+        NetError.SendFailed => { net_close(sock); fail .SendFailed }
+        NetError.RecvFailed => { net_close(sock); fail .RecvFailed }
+        NetError.Timeout => { net_close(sock); fail .Timeout }
+    }
+    let reply: Vec<u8> = Vec.filled(262, 0u8)
+    let n = net_recv_once(sock, mut reply, timeout_ms) catch {
+        _ => { net_close(sock); fail .HandshakeFailed }
+    }
+    if n < 2 || reply[0] != 5u8 || reply[1] == 255u8 {
+        net_close(sock)
+        fail .HandshakeFailed
+    }
+    if reply[1] == 2u8 {
+        if !has_auth {
+            net_close(sock)
+            fail .AuthFailed
+        }
+        let auth_req = socks5_build_auth(user, password) catch {
+            _ => { net_close(sock); fail .AuthFailed }
+        }
+        net_send_all(sock, auth_req.view_of()) catch {
+            _ => { net_close(sock); fail .AuthFailed }
+        }
+        let an = net_recv_once(sock, mut reply, timeout_ms) catch {
+            _ => { net_close(sock); fail .AuthFailed }
+        }
+        if an < 2 || reply[1] != 0u8 {
+            net_close(sock)
+            fail .AuthFailed
+        }
+    }
+    let req = socks5_build_connect(dest_host, dest_port) catch {
+        _ => { net_close(sock); fail .BadHost }
+    }
+    net_send_all(sock, req.view_of()) catch {
+        _ => { net_close(sock); fail .ConnectRejected }
+    }
+    let cn = net_recv_once(sock, mut reply, timeout_ms) catch {
+        _ => { net_close(sock); fail .ConnectRejected }
+    }
+    if cn < 2 || reply[0] != 5u8 || reply[1] != 0u8 {
+        net_close(sock)
+        fail .ConnectRejected
+    }
+    sock
+}
+
+test "socks5 packet builders encode greeting and connect frame" {
+    let g = socks5_build_greeting(false)
+    assert g.len() == 3 && g.view_of()[0] == 5u8 && g.view_of()[1] == 1u8
+    let ga = socks5_build_greeting(true)
+    assert ga.len() == 4 && ga.view_of()[3] == 2u8
+    let c = socks5_build_connect("api.opencode.ai", 443)?
+    assert c.view_of()[0] == 5u8 && c.view_of()[3] == 3u8
+}

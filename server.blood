@@ -1,0 +1,104 @@
+namespace openhop_blood
+
+pub const RELAY_POLL_MS: u64 = 5000
+pub const RELAY_IDLE_TICKS_MAX: u64 = 60
+pub const NO_REAL_IP_MSG: str = "openhop: protected route unavailable; refusing direct connection for OpenCode"
+
+@derive(Copy, std.Eq)
+pub enum RouteError {
+    NoRealIp,
+    UpstreamDown,
+}
+
+pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { Winsock } fails { RouteError } {
+    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+        return net_connect(host, port, 3000) catch { _ => fail .UpstreamDown }
+    }
+    let opencode = is_opencode_host(host)
+    match cfg.mode {
+        .Warp => {
+            for _ in 0..WARP_RETRY_COUNT {
+                let s = socks5_open_tunnel("127.0.0.1", WARP_PROXY_PORT, host, port, "", "", WARP_CONNECT_TIMEOUT_MS) catch {
+                    _ => continue
+                }
+                return s
+            }
+            if opencode {
+                fail .NoRealIp
+            }
+            net_connect(host, port, 4000) catch { _ => fail .UpstreamDown }
+        }
+        .Tor => {
+            let s = socks5_open_tunnel("127.0.0.1", 9050, host, port, "", "", 10_000) catch {
+                _ => {
+                    if opencode {
+                        fail .NoRealIp
+                    }
+                    return net_connect(host, port, 4000) catch { _ => fail .UpstreamDown }
+                }
+            }
+            s
+        }
+        .Custom => {
+            let entries = parse_proxy_entries(cfg.custom_proxy)
+            let tries = if entries.len() < MAX_CUSTOM_TRIES { entries.len() } else { MAX_CUSTOM_TRIES }
+            for i in 0..tries {
+                let e = entries[i]
+                let s = socks5_open_tunnel(e.host, e.port, host, port, e.user, e.password, CUSTOM_SOCKS_TIMEOUT_MS) catch {
+                    _ => continue
+                }
+                return s
+            }
+            if opencode {
+                fail .NoRealIp
+            }
+            fail .UpstreamDown
+        }
+        .Vpn => {
+            if opencode {
+                fail .NoRealIp
+            }
+            net_connect(host, port, 4000) catch { _ => fail .UpstreamDown }
+        }
+    }
+}
+
+pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { Winsock } {
+    defer net_close(client)
+    let raw = net_recv_head(client, 65536, 5000) catch { _ => return }
+    let req = parse_http_head(raw) catch {
+        _ => {
+            net_send_str(client, build_error_response(400, "Bad Request")) catch { _ => return }
+            return
+        }
+    }
+    let upstream = open_upstream(cfg, req.host, req.port) catch {
+        RouteError.NoRealIp => {
+            net_send_str(client, build_error_response(503, NO_REAL_IP_MSG)) catch { _ => return }
+            return
+        }
+        RouteError.UpstreamDown => {
+            net_send_str(client, build_error_response(503, "Upstream unavailable")) catch { _ => return }
+            return
+        }
+    }
+    defer net_close(upstream)
+    if req.method == "CONNECT" {
+        net_send_str(client, "HTTP/1.1 200 Connection Established\r\n\r\n") catch { _ => return }
+        net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
+        return
+    }
+    net_send_str(upstream, raw) catch { _ => return }
+    net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
+}
+
+pub fn serve_proxy(port: u64, cfg: EgressConfig) needs { Winsock, std.sys.Stdio } fails { NetError } {
+    let listener = net_listen_loopback(port)?
+    defer net_close(listener)
+    std.sys.Stdio.write_out("openhop-blood listening on 127.0.0.1:${port}\n") catch { _ => () }
+    loop (served: u64 = 0) {
+        let client = net_accept(listener) catch { _ => continue(served) }
+        handle_proxy_client(client, cfg)
+        continue(served + 1)
+    }
+}

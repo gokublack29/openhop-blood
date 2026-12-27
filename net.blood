@@ -1,0 +1,161 @@
+namespace openhop_blood
+
+@repr(transparent)
+@derive(Copy, std.Eq)
+pub struct Socket {
+    priv raw: u64,
+}
+
+@derive(Copy, std.Eq)
+pub enum NetError {
+    InitFailed,
+    BindFailed,
+    AcceptFailed,
+    ConnectFailed,
+    SendFailed,
+    RecvFailed,
+    Timeout,
+}
+
+extern service Winsock {
+    fn wsa_init() -> i32 = "oh_wsa_init"
+    fn listen_loopback(port: u16) -> u64 = "oh_listen_loopback"
+    fn accept(listen_handle: u64) -> u64 = "oh_accept"
+    fn connect_timeout(host: [u8], port: u16, timeout_ms: u32) -> u64 = "oh_connect_timeout"
+    fn set_keepalive(handle: u64, idle_ms: u32, interval_ms: u32) -> i32 = "oh_set_keepalive"
+    fn send_all(handle: u64, data: [u8]) -> i64 = "oh_send_all"
+    fn recv_once(handle: u64, mut buf: [u8], timeout_ms: u32) -> i64 = "oh_recv_once"
+    fn poll_pair(a_handle: u64, b_handle: u64, timeout_ms: u32) -> i32 = "oh_poll_pair"
+    fn shutdown_wr(handle: u64) -> i32 = "oh_shutdown_wr"
+    fn close(handle: u64) = "oh_close"
+}
+
+pub fn net_listen_loopback(port: u64) -> Socket needs { Winsock } fails { NetError } {
+    if Winsock.wsa_init() != 0 {
+        fail .InitFailed
+    }
+    let raw = Winsock.listen_loopback(port.to_u16())
+    if raw == 0 {
+        fail .BindFailed
+    }
+    Socket { raw: raw }
+}
+
+pub fn net_accept(listener: Socket) -> Socket needs { Winsock } fails { NetError } {
+    let raw = Winsock.accept(listener.raw)
+    if raw == 0 {
+        fail .AcceptFailed
+    }
+    Socket { raw: raw }
+}
+
+pub fn net_connect(host: str, port: u64, timeout_ms: u64) -> Socket needs { Winsock } fails { NetError } {
+    let bytes = std.bytes.of_str(host)
+    let raw = Winsock.connect_timeout(bytes, port.to_u16(), timeout_ms.to_u32())
+    if raw == 0 {
+        fail .ConnectFailed
+    }
+    let sock = Socket { raw: raw }
+    let _ = Winsock.set_keepalive(sock.raw, 15000u32, 5000u32)
+    sock
+}
+
+pub fn net_send_all(sock: Socket, data: [u8]) needs { Winsock } fails { NetError } {
+    if data.len() == 0 {
+        return
+    }
+    let n = Winsock.send_all(sock.raw, data)
+    if n < 0 {
+        fail .SendFailed
+    }
+}
+
+pub fn net_send_str(sock: Socket, text: str) needs { Winsock } fails { NetError } {
+    let bytes = std.bytes.of_str(text)
+    net_send_all(sock, bytes)?
+}
+
+pub fn net_recv_once(sock: Socket, mut buf: [u8], timeout_ms: u64) -> u64 needs { Winsock } fails { NetError } {
+    let n = Winsock.recv_once(sock.raw, mut buf, timeout_ms.to_u32())
+    if n == -2 {
+        fail .Timeout
+    }
+    if n < 0 {
+        fail .RecvFailed
+    }
+    n.to_u64()
+}
+
+pub fn net_recv_head(sock: Socket, max_bytes: u64, timeout_ms: u64) -> str needs { Winsock } fails { NetError } {
+    let out = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.filled(4096, 0u8)
+    loop (total: u64 = 0) {
+        if total >= max_bytes {
+            break
+        }
+        let n = net_recv_once(sock, mut scratch, timeout_ms)?
+        if n == 0 {
+            break
+        }
+        out.push_bytes(scratch[0..n])
+        total += n
+        let text = out.to_str() catch { _ => continue(total) }
+        if text.contains("\r\n\r\n") || text.contains("\n\n") {
+            return text
+        }
+        continue(total)
+    }
+    out.to_str() catch { _ => fail .RecvFailed }
+}
+
+pub fn net_poll_pair(a: Socket, b: Socket, timeout_ms: u64) -> i32 needs { Winsock } {
+    Winsock.poll_pair(a.raw, b.raw, timeout_ms.to_u32())
+}
+
+pub fn net_shutdown_wr(sock: Socket) needs { Winsock } {
+    let _ = Winsock.shutdown_wr(sock.raw)
+}
+
+pub fn net_close(sock: Socket) needs { Winsock } {
+    Winsock.close(sock.raw)
+}
+
+pub fn net_relay(client: Socket, upstream: Socket, idle_ticks_max: u64, poll_ms: u64) needs { Winsock } {
+    let buf: Vec<u8> = Vec.filled(16384, 0u8)
+    let client_open = true
+    let upstream_open = true
+    loop (idle: u64 = 0) {
+        if !client_open && !upstream_open {
+            break
+        }
+        if idle >= idle_ticks_max {
+            break
+        }
+        let ready = net_poll_pair(client, upstream, poll_ms)
+        if ready < 0 {
+            break
+        }
+        if ready == 0 {
+            continue(idle + 1)
+        }
+        if (ready & 1) != 0 && client_open {
+            let n = net_recv_once(client, mut buf, 0) catch { _ => 0 }
+            if n == 0 {
+                client_open = false
+                net_shutdown_wr(upstream)
+            } else {
+                net_send_all(upstream, buf[0..n]) catch { _ => break }
+            }
+        }
+        if (ready & 2) != 0 && upstream_open {
+            let n = net_recv_once(upstream, mut buf, 0) catch { _ => 0 }
+            if n == 0 {
+                upstream_open = false
+                net_shutdown_wr(client)
+            } else {
+                net_send_all(client, buf[0..n]) catch { _ => break }
+            }
+        }
+        continue(0)
+    }
+}

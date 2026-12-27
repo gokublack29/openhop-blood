@@ -10,7 +10,7 @@ pub enum HoldAction {
     Stop,
 }
 
-@derive(std.Eq, std.Json)
+@derive(Copy, std.Eq, std.Json)
 pub struct HoldEntry {
     pub since: u64,
     pub beat: u64,

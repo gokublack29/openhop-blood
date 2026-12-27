@@ -2,4 +2,22 @@ Package {
     name: "openhop_blood"
     version: "0.1.0"
     entry: "openhop_blood.main"
+    ffi: Ffi {
+        symbols: [
+            "oh_wsa_init",
+            "oh_listen_loopback",
+            "oh_accept",
+            "oh_connect_timeout",
+            "oh_set_keepalive",
+            "oh_send_all",
+            "oh_recv_once",
+            "oh_poll_pair",
+            "oh_shutdown_wr",
+            "oh_close",
+        ]
+        windows: Link {
+            c_sources: ["ffi/winsock_shim.c"]
+            libs: ["ws2_32"]
+        }
+    }
 }
