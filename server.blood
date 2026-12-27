@@ -96,9 +96,16 @@ pub fn serve_proxy(port: u64, cfg: EgressConfig) needs { Winsock, std.sys.Stdio 
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
     std.sys.Stdio.write_out("openhop-blood listening on 127.0.0.1:${port}\n") catch { _ => () }
-    loop (served: u64 = 0) {
-        let client = net_accept(listener) catch { _ => continue(served) }
+    loop (served: u64 = 0, accept_fails: u64 = 0) {
+        let client = net_accept(listener) catch {
+            _ => {
+                if accept_fails >= 32 {
+                    break
+                }
+                continue(served, accept_fails + 1)
+            }
+        }
         handle_proxy_client(client, cfg)
-        continue(served + 1)
+        continue(served + 1, 0)
     }
 }
