@@ -10,6 +10,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mstcpip.h>
+#include <windows.h>
 
 typedef SOCKET oh_sock_t;
 #define OH_INVALID_SOCK INVALID_SOCKET
@@ -17,18 +18,29 @@ typedef SOCKET oh_sock_t;
 #define oh_shutdown_raw(s) shutdown((s), SD_SEND)
 #define OH_SEND_FLAGS 0
 
-static int oh_net_ready = 0;
+static volatile LONG oh_net_state = 0;
+
+static uint64_t oh_now_ms(void) {
+    return (uint64_t)GetTickCount64();
+}
 
 int32_t oh_net_init(void) {
-    if (oh_net_ready) {
+    if (InterlockedCompareExchange(&oh_net_state, 0, 0) == 2) {
         return 0;
     }
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        return -1;
+    if (InterlockedCompareExchange(&oh_net_state, 1, 0) == 0) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            InterlockedExchange(&oh_net_state, 0);
+            return -1;
+        }
+        InterlockedExchange(&oh_net_state, 2);
+        return 0;
     }
-    oh_net_ready = 1;
-    return 0;
+    while (InterlockedCompareExchange(&oh_net_state, 0, 0) == 1) {
+        Sleep(1);
+    }
+    return InterlockedCompareExchange(&oh_net_state, 0, 0) == 2 ? 0 : -1;
 }
 
 static void oh_set_nonblock(oh_sock_t s, int on) {
@@ -67,15 +79,12 @@ int32_t oh_set_keepalive(uint64_t handle, uint32_t idle_ms, uint32_t interval_ms
 
 static int oh_wait_writable(oh_sock_t s, uint32_t timeout_ms) {
     fd_set wfds;
-    fd_set efds;
     FD_ZERO(&wfds);
-    FD_ZERO(&efds);
     FD_SET(s, &wfds);
-    FD_SET(s, &efds);
     struct timeval tv;
     tv.tv_sec = (long)(timeout_ms / 1000U);
     tv.tv_usec = (long)((timeout_ms % 1000U) * 1000U);
-    int sel = select(0, NULL, &wfds, &efds, &tv);
+    int sel = select(0, NULL, &wfds, NULL, &tv);
     return (sel > 0 && FD_ISSET(s, &wfds)) ? 1 : 0;
 }
 
@@ -89,38 +98,37 @@ static int oh_wait_readable(oh_sock_t s, uint32_t timeout_ms) {
     return select(0, &rfds, NULL, NULL, &tv);
 }
 
-int32_t oh_poll_pair(uint64_t a_handle, uint64_t b_handle, uint32_t timeout_ms) {
-    if (a_handle == 0 || b_handle == 0) {
-        return -1;
+int32_t oh_poll_pair(uint64_t a_handle, uint64_t b_handle, uint32_t timeout_ms, int32_t watch_mask) {
+    int watch_a = (watch_mask & 1) != 0 && a_handle != 0;
+    int watch_b = (watch_mask & 2) != 0 && b_handle != 0;
+    if (!watch_a && !watch_b) {
+        return 0;
     }
-    oh_sock_t a = (oh_sock_t)(a_handle - 1ULL);
-    oh_sock_t b = (oh_sock_t)(b_handle - 1ULL);
     fd_set rfds;
-    fd_set efds;
     FD_ZERO(&rfds);
-    FD_ZERO(&efds);
-    FD_SET(a, &rfds);
-    FD_SET(b, &rfds);
-    FD_SET(a, &efds);
-    FD_SET(b, &efds);
+    oh_sock_t a = watch_a ? (oh_sock_t)(a_handle - 1ULL) : OH_INVALID_SOCK;
+    oh_sock_t b = watch_b ? (oh_sock_t)(b_handle - 1ULL) : OH_INVALID_SOCK;
+    if (watch_a) {
+        FD_SET(a, &rfds);
+    }
+    if (watch_b) {
+        FD_SET(b, &rfds);
+    }
     struct timeval tv;
     tv.tv_sec = (long)(timeout_ms / 1000U);
     tv.tv_usec = (long)((timeout_ms % 1000U) * 1000U);
-    int sel = select(0, &rfds, NULL, &efds, &tv);
+    int sel = select(0, &rfds, NULL, NULL, &tv);
     if (sel < 0) {
         return -1;
     }
     if (sel == 0) {
         return 0;
     }
-    if (FD_ISSET(a, &efds) || FD_ISSET(b, &efds)) {
-        return -1;
-    }
     int32_t mask = 0;
-    if (FD_ISSET(a, &rfds)) {
+    if (watch_a && FD_ISSET(a, &rfds)) {
         mask |= 1;
     }
-    if (FD_ISSET(b, &rfds)) {
+    if (watch_b && FD_ISSET(b, &rfds)) {
         mask |= 2;
     }
     return mask;
@@ -135,6 +143,7 @@ int32_t oh_poll_pair(uint64_t a_handle, uint64_t b_handle, uint32_t timeout_ms) 
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int oh_sock_t;
@@ -146,6 +155,14 @@ typedef int oh_sock_t;
 #else
 #define OH_SEND_FLAGS 0
 #endif
+
+static uint64_t oh_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 int32_t oh_net_init(void) {
     return 0;
@@ -230,32 +247,45 @@ static int oh_wait_readable(oh_sock_t s, uint32_t timeout_ms) {
     return poll(&pfd, 1, (int)timeout_ms);
 }
 
-int32_t oh_poll_pair(uint64_t a_handle, uint64_t b_handle, uint32_t timeout_ms) {
-    if (a_handle == 0 || b_handle == 0) {
-        return -1;
-    }
+int32_t oh_poll_pair(uint64_t a_handle, uint64_t b_handle, uint32_t timeout_ms, int32_t watch_mask) {
     struct pollfd pfds[2];
-    pfds[0].fd = (oh_sock_t)(a_handle - 1ULL);
-    pfds[0].events = POLLIN;
-    pfds[0].revents = 0;
-    pfds[1].fd = (oh_sock_t)(b_handle - 1ULL);
-    pfds[1].events = POLLIN;
-    pfds[1].revents = 0;
-    int rc = poll(pfds, 2, (int)timeout_ms);
+    nfds_t count = 0;
+    int idx_a = -1;
+    int idx_b = -1;
+    if ((watch_mask & 1) != 0 && a_handle != 0) {
+        idx_a = (int)count;
+        pfds[count].fd = (oh_sock_t)(a_handle - 1ULL);
+        pfds[count].events = POLLIN;
+        pfds[count].revents = 0;
+        count++;
+    }
+    if ((watch_mask & 2) != 0 && b_handle != 0) {
+        idx_b = (int)count;
+        pfds[count].fd = (oh_sock_t)(b_handle - 1ULL);
+        pfds[count].events = POLLIN;
+        pfds[count].revents = 0;
+        count++;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    int rc = poll(pfds, count, (int)timeout_ms);
     if (rc < 0) {
         return -1;
     }
     if (rc == 0) {
         return 0;
     }
-    if ((pfds[0].revents & POLLNVAL) || (pfds[1].revents & POLLNVAL)) {
-        return -1;
+    for (nfds_t i = 0; i < count; i++) {
+        if (pfds[i].revents & POLLNVAL) {
+            return -1;
+        }
     }
     int32_t mask = 0;
-    if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (idx_a >= 0 && (pfds[idx_a].revents & (POLLIN | POLLHUP | POLLERR))) {
         mask |= 1;
     }
-    if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (idx_b >= 0 && (pfds[idx_b].revents & (POLLIN | POLLHUP | POLLERR))) {
         mask |= 2;
     }
     return mask;
@@ -304,6 +334,11 @@ uint64_t oh_connect_timeout(const uint8_t *host_ptr, size_t host_len, uint16_t p
     if (oh_net_init() != 0 || host_ptr == NULL || host_len == 0 || host_len > 253) {
         return 0;
     }
+    for (size_t i = 0; i < host_len; i++) {
+        if (host_ptr[i] == 0) {
+            return 0;
+        }
+    }
     char host[256];
     memcpy(host, host_ptr, host_len);
     host[host_len] = '\0';
@@ -320,8 +355,14 @@ uint64_t oh_connect_timeout(const uint8_t *host_ptr, size_t host_len, uint16_t p
         return 0;
     }
 
+    uint64_t deadline = oh_now_ms() + (uint64_t)timeout_ms;
     oh_sock_t connected = OH_INVALID_SOCK;
     for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        uint64_t now = oh_now_ms();
+        if (now >= deadline) {
+            break;
+        }
+        uint32_t remaining_ms = (uint32_t)(deadline - now);
         oh_sock_t s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (s == OH_INVALID_SOCK) {
             continue;
@@ -334,7 +375,7 @@ uint64_t oh_connect_timeout(const uint8_t *host_ptr, size_t host_len, uint16_t p
             connected = s;
             break;
         }
-        if (oh_connect_in_progress() && oh_wait_writable(s, timeout_ms)) {
+        if (oh_connect_in_progress() && oh_wait_writable(s, remaining_ms)) {
             int so_err = 0;
             socklen_t so_len = (socklen_t)sizeof(so_err);
             if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len) == 0 && so_err == 0) {

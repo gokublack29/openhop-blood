@@ -16,7 +16,7 @@ pub fn is_free_limit(err_type: str, err_message: str) -> bool {
         return true
     }
     if err_type == "provider.quota" {
-        let low = err_message
+        let low = ascii_lower(err_message)
         return low.contains(LIMIT_NOTE_EN) || low.contains(LIMIT_NOTE_ES) || low.contains("openhop")
     }
     false

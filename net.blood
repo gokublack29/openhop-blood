@@ -25,7 +25,7 @@ extern service NetShim {
     fn set_keepalive(handle: u64, idle_ms: u32, interval_ms: u32) -> i32 = "oh_set_keepalive"
     fn send_all(handle: u64, data: [u8]) -> i64 = "oh_send_all"
     fn recv_once(handle: u64, mut buf: [u8], timeout_ms: u32) -> i64 = "oh_recv_once"
-    fn poll_pair(a_handle: u64, b_handle: u64, timeout_ms: u32) -> i32 = "oh_poll_pair"
+    fn poll_pair(a_handle: u64, b_handle: u64, timeout_ms: u32, watch_mask: i32) -> i32 = "oh_poll_pair"
     fn shutdown_wr(handle: u64) -> i32 = "oh_shutdown_wr"
     fn close(handle: u64) = "oh_close"
 }
@@ -91,11 +91,13 @@ pub fn net_recv_head(sock: Socket, max_bytes: u64, timeout_ms: u64) -> str needs
     let scratch: Vec<u8> = Vec.filled(4096, 0u8)
     loop (total: u64 = 0) {
         if total >= max_bytes {
-            break
+            fail .RecvFailed
         }
-        let n = net_recv_once(sock, mut scratch, timeout_ms)?
+        let left = max_bytes - total
+        let cap = if left < 4096 { left } else { 4096 }
+        let n = net_recv_once(sock, mut scratch[0..cap], timeout_ms)?
         if n == 0 {
-            break
+            fail .RecvFailed
         }
         out.push_bytes(scratch[0..n])
         total += n
@@ -105,11 +107,11 @@ pub fn net_recv_head(sock: Socket, max_bytes: u64, timeout_ms: u64) -> str needs
         }
         continue(total)
     }
-    out.to_str() catch { _ => fail .RecvFailed }
+    fail .RecvFailed
 }
 
-pub fn net_poll_pair(a: Socket, b: Socket, timeout_ms: u64) -> i32 needs { NetShim } {
-    NetShim.poll_pair(a.raw, b.raw, timeout_ms.to_u32())
+pub fn net_poll_pair(a: Socket, b: Socket, timeout_ms: u64, watch_mask: i32) -> i32 needs { NetShim } {
+    NetShim.poll_pair(a.raw, b.raw, timeout_ms.to_u32(), watch_mask)
 }
 
 pub fn net_shutdown_wr(sock: Socket) needs { NetShim } {
@@ -131,7 +133,8 @@ pub fn net_relay(client: Socket, upstream: Socket, idle_ticks_max: u64, poll_ms:
         if idle >= idle_ticks_max {
             break
         }
-        let ready = net_poll_pair(client, upstream, poll_ms)
+        let watch: i32 = (if client_open { 1 } else { 0 }) | (if upstream_open { 2 } else { 0 })
+        let ready = net_poll_pair(client, upstream, poll_ms, watch)
         if ready < 0 {
             break
         }
