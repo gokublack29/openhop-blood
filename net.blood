@@ -101,7 +101,7 @@ pub fn net_recv_head(sock: Socket, max_bytes: u64, timeout_ms: u64) -> str needs
         }
         out.push_bytes(scratch[0..n])
         total += n
-        let text = out.to_str() catch { _ => continue(total) }
+        let text = out.to_str() catch { std.Malformed => continue(total) }
         if text.contains("\r\n\r\n") || text.contains("\n\n") {
             return text
         }
@@ -142,21 +142,53 @@ pub fn net_relay(client: Socket, upstream: Socket, idle_ticks_max: u64, poll_ms:
             continue(idle + 1)
         }
         if (ready & 1) != 0 && client_open {
-            let n = net_recv_once(client, mut buf, 0) catch { _ => 0 }
+            let n = net_recv_once(client, mut buf, 0) catch {
+                NetError.InitFailed => 0
+                NetError.BindFailed => 0
+                NetError.AcceptFailed => 0
+                NetError.ConnectFailed => 0
+                NetError.SendFailed => 0
+                NetError.RecvFailed => 0
+                NetError.Timeout => 0
+            }
             if n == 0 {
                 client_open = false
                 net_shutdown_wr(upstream)
             } else {
-                net_send_all(upstream, buf[0..n]) catch { _ => break }
+                net_send_all(upstream, buf[0..n]) catch {
+                    NetError.InitFailed => break
+                    NetError.BindFailed => break
+                    NetError.AcceptFailed => break
+                    NetError.ConnectFailed => break
+                    NetError.SendFailed => break
+                    NetError.RecvFailed => break
+                    NetError.Timeout => break
+                }
             }
         }
         if (ready & 2) != 0 && upstream_open {
-            let n = net_recv_once(upstream, mut buf, 0) catch { _ => 0 }
+            let n = net_recv_once(upstream, mut buf, 0) catch {
+                NetError.InitFailed => 0
+                NetError.BindFailed => 0
+                NetError.AcceptFailed => 0
+                NetError.ConnectFailed => 0
+                NetError.SendFailed => 0
+                NetError.RecvFailed => 0
+                NetError.Timeout => 0
+            }
             if n == 0 {
                 upstream_open = false
                 net_shutdown_wr(client)
             } else {
-                net_send_all(client, buf[0..n]) catch { _ => break }
+                net_send_all(client, buf[0..n]) catch {
+                    NetError.InitFailed => break
+                    NetError.BindFailed => break
+                    NetError.AcceptFailed => break
+                    NetError.ConnectFailed => break
+                    NetError.SendFailed => break
+                    NetError.RecvFailed => break
+                    NetError.Timeout => break
+                }
             }
         }
         continue(0)

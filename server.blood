@@ -10,13 +10,123 @@ pub enum RouteError {
     UpstreamDown,
 }
 
-priv fn is_loopback_host(host: str) -> bool {
-    let h = ascii_lower(host.trim().replace("[", "").replace("]", ""))
-    if h.ends_with(".") {
-        let trimmed = h[0..(h.len() - 1)]
-        return trimmed == "localhost"
+priv fn is_ipv4_loopback(h: str) -> bool {
+    let parts = h.split(".")
+    if parts.len() != 4 {
+        return false
     }
-    h == "localhost" || h == "::1" || h.starts_with("127.")
+    let o0 = std.num.parse_u64(parts[0]) catch {
+        std.Malformed => return false
+        std.Overflow => return false
+    }
+    if o0 != 127 {
+        return false
+    }
+    for i in 1..4 {
+        let o = std.num.parse_u64(parts[i]) catch {
+            std.Malformed => return false
+            std.Overflow => return false
+        }
+        if o > 255 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let h = normalize_host(host)
+    h == "localhost" || h == "::1" || is_ipv4_loopback(h)
+}
+
+pub fn effective_proxy_scheme(entry: ProxyEntry, cfg: EgressConfig) -> ProxyScheme {
+    let scheme = ascii_lower(entry.scheme.trim())
+    if scheme == "http" {
+        return .Http
+    }
+    if scheme == "socks5" {
+        return .Socks5
+    }
+    if ascii_lower(cfg.custom_type.trim()) == "http" {
+        .Http
+    } else {
+        .Socks5
+    }
+}
+
+priv fn base64_encode(raw: str) -> str fails { std.Malformed } {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((raw.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    loop (idx: u64 = i) {
+        if idx >= raw.len() {
+            break
+        }
+        let b0 = raw.byte(idx).to_u64()
+        let has_b1 = idx + 1 < raw.len()
+        let has_b2 = idx + 2 < raw.len()
+        let b1: u64 = if has_b1 { raw.byte(idx + 1).to_u64() } else { 0 }
+        let b2: u64 = if has_b2 { raw.byte(idx + 2).to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(alpha.byte((triple >> 18) & 63))
+        out.push_byte(alpha.byte((triple >> 12) & 63))
+        if has_b1 {
+            out.push_byte(alpha.byte((triple >> 6) & 63))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has_b2 {
+            out.push_byte(alpha.byte(triple & 63))
+        } else {
+            out.push_byte(61u8)
+        }
+        continue(idx + 3)
+    }
+    out.to_str()?
+}
+
+pub fn http_open_tunnel(
+    proxy_host: str,
+    proxy_port: u64,
+    dest_host: str,
+    dest_port: u64,
+    user: str,
+    password: str,
+    timeout_ms: u64,
+) -> Socket needs { NetShim } fails { NetError } {
+    let auth: Option<str> = if !user.is_empty() {
+        let encoded = base64_encode("${user}:${password}") catch {
+            std.Malformed => fail .ConnectFailed
+        }
+        .Some(encoded)
+    } else {
+        .None
+    }
+    let sock = net_connect(proxy_host, proxy_port, timeout_ms)?
+    let req = build_connect_request(dest_host, dest_port, auth)
+    net_send_str(sock, req) catch {
+        NetError.InitFailed => { net_close(sock); fail .InitFailed }
+        NetError.BindFailed => { net_close(sock); fail .BindFailed }
+        NetError.AcceptFailed => { net_close(sock); fail .AcceptFailed }
+        NetError.ConnectFailed => { net_close(sock); fail .ConnectFailed }
+        NetError.SendFailed => { net_close(sock); fail .SendFailed }
+        NetError.RecvFailed => { net_close(sock); fail .RecvFailed }
+        NetError.Timeout => { net_close(sock); fail .Timeout }
+    }
+    let reply = net_recv_head(sock, 8192, timeout_ms) catch {
+        NetError.InitFailed => { net_close(sock); fail .InitFailed }
+        NetError.BindFailed => { net_close(sock); fail .BindFailed }
+        NetError.AcceptFailed => { net_close(sock); fail .AcceptFailed }
+        NetError.ConnectFailed => { net_close(sock); fail .ConnectFailed }
+        NetError.SendFailed => { net_close(sock); fail .SendFailed }
+        NetError.RecvFailed => { net_close(sock); fail .RecvFailed }
+        NetError.Timeout => { net_close(sock); fail .Timeout }
+    }
+    if !is_http_2xx_status(reply) {
+        net_close(sock)
+        fail .ConnectFailed
+    }
+    sock
 }
 
 pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { NetShim } fails { RouteError } {
@@ -24,14 +134,32 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
         if port == EXTRAS_PORT {
             fail .UpstreamDown
         }
-        return net_connect(host, port, 3000) catch { _ => fail .UpstreamDown }
+        return net_connect(host, port, 3000) catch {
+            NetError.InitFailed => fail .UpstreamDown
+            NetError.BindFailed => fail .UpstreamDown
+            NetError.AcceptFailed => fail .UpstreamDown
+            NetError.ConnectFailed => fail .UpstreamDown
+            NetError.SendFailed => fail .UpstreamDown
+            NetError.RecvFailed => fail .UpstreamDown
+            NetError.Timeout => fail .UpstreamDown
+        }
     }
     let opencode = is_opencode_host(host)
     match cfg.mode {
         .Warp => {
             for _ in 0..WARP_RETRY_COUNT {
                 let s = socks5_open_tunnel("127.0.0.1", WARP_PROXY_PORT, host, port, "", "", WARP_CONNECT_TIMEOUT_MS) catch {
-                    _ => continue
+                    NetError.InitFailed => continue
+                    NetError.BindFailed => continue
+                    NetError.AcceptFailed => continue
+                    NetError.ConnectFailed => continue
+                    NetError.SendFailed => continue
+                    NetError.RecvFailed => continue
+                    NetError.Timeout => continue
+                    SocksError.BadHost => continue
+                    SocksError.HandshakeFailed => continue
+                    SocksError.AuthFailed => continue
+                    SocksError.ConnectRejected => continue
                 }
                 return s
             }
@@ -44,7 +172,17 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
             let ports: Vec<u64> = [9050, 9150]
             for tor_port in ports {
                 let s = socks5_open_tunnel("127.0.0.1", tor_port, host, port, "", "", 5000) catch {
-                    _ => continue
+                    NetError.InitFailed => continue
+                    NetError.BindFailed => continue
+                    NetError.AcceptFailed => continue
+                    NetError.ConnectFailed => continue
+                    NetError.SendFailed => continue
+                    NetError.RecvFailed => continue
+                    NetError.Timeout => continue
+                    SocksError.BadHost => continue
+                    SocksError.HandshakeFailed => continue
+                    SocksError.AuthFailed => continue
+                    SocksError.ConnectRejected => continue
                 }
                 return s
             }
@@ -58,8 +196,30 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
             let tries = if entries.len() < MAX_CUSTOM_TRIES { entries.len() } else { MAX_CUSTOM_TRIES }
             for i in 0..tries {
                 let e = entries[i]
-                let s = socks5_open_tunnel(e.host, e.port, host, port, e.user, e.password, CUSTOM_SOCKS_TIMEOUT_MS) catch {
-                    _ => continue
+                let scheme = effective_proxy_scheme(e, cfg)
+                let s = match scheme {
+                    .Http => http_open_tunnel(e.host, e.port, host, port, e.user, e.password, CUSTOM_HTTP_TIMEOUT_MS) catch {
+                        NetError.InitFailed => continue
+                        NetError.BindFailed => continue
+                        NetError.AcceptFailed => continue
+                        NetError.ConnectFailed => continue
+                        NetError.SendFailed => continue
+                        NetError.RecvFailed => continue
+                        NetError.Timeout => continue
+                    }
+                    .Socks5 => socks5_open_tunnel(e.host, e.port, host, port, e.user, e.password, CUSTOM_SOCKS_TIMEOUT_MS) catch {
+                        NetError.InitFailed => continue
+                        NetError.BindFailed => continue
+                        NetError.AcceptFailed => continue
+                        NetError.ConnectFailed => continue
+                        NetError.SendFailed => continue
+                        NetError.RecvFailed => continue
+                        NetError.Timeout => continue
+                        SocksError.BadHost => continue
+                        SocksError.HandshakeFailed => continue
+                        SocksError.AuthFailed => continue
+                        SocksError.ConnectRejected => continue
+                    }
                 }
                 return s
             }
@@ -77,49 +237,158 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
     }
 }
 
+priv fn send_quiet(sock: Socket, msg: str) needs { NetShim } {
+    net_send_str(sock, msg) catch {
+        NetError.InitFailed => return
+        NetError.BindFailed => return
+        NetError.AcceptFailed => return
+        NetError.ConnectFailed => return
+        NetError.SendFailed => return
+        NetError.RecvFailed => return
+        NetError.Timeout => return
+    }
+}
+
 pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { NetShim } {
     defer net_close(client)
-    let raw = net_recv_head(client, 65536, 5000) catch { _ => return }
+    let raw = net_recv_head(client, 65536, 5000) catch {
+        NetError.InitFailed => return
+        NetError.BindFailed => return
+        NetError.AcceptFailed => return
+        NetError.ConnectFailed => return
+        NetError.SendFailed => return
+        NetError.RecvFailed => return
+        NetError.Timeout => return
+    }
     let req = parse_http_head(raw) catch {
-        _ => {
-            net_send_str(client, build_error_response(400, "Bad Request")) catch { _ => return }
+        RequestError.Empty => {
+            send_quiet(client, build_error_response(400, "Bad Request"))
+            return
+        }
+        RequestError.MalformedRequestLine => {
+            send_quiet(client, build_error_response(400, "Bad Request"))
+            return
+        }
+        RequestError.BadPort => {
+            send_quiet(client, build_error_response(400, "Bad Request"))
+            return
+        }
+        RequestError.BadContentLength => {
+            send_quiet(client, build_error_response(400, "Bad Request"))
+            return
+        }
+        RequestError.MissingHost => {
+            send_quiet(client, build_error_response(400, "Bad Request"))
             return
         }
     }
     let upstream = open_upstream(cfg, req.host, req.port) catch {
         RouteError.NoRealIp => {
-            net_send_str(client, build_error_response(503, NO_REAL_IP_MSG)) catch { _ => return }
+            send_quiet(client, build_error_response(503, NO_REAL_IP_MSG))
             return
         }
         RouteError.UpstreamDown => {
-            net_send_str(client, build_error_response(503, "Upstream unavailable")) catch { _ => return }
+            send_quiet(client, build_error_response(503, "Upstream unavailable"))
             return
         }
     }
     defer net_close(upstream)
     if req.method == "CONNECT" {
-        net_send_str(client, "HTTP/1.1 200 Connection Established\r\n\r\n") catch { _ => return }
+        net_send_str(client, "HTTP/1.1 200 Connection Established\r\n\r\n") catch {
+            NetError.InitFailed => return
+            NetError.BindFailed => return
+            NetError.AcceptFailed => return
+            NetError.ConnectFailed => return
+            NetError.SendFailed => return
+            NetError.RecvFailed => return
+            NetError.Timeout => return
+        }
         net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
         return
     }
-    net_send_str(upstream, raw) catch { _ => return }
+    net_send_str(upstream, raw) catch {
+        NetError.InitFailed => return
+        NetError.BindFailed => return
+        NetError.AcceptFailed => return
+        NetError.ConnectFailed => return
+        NetError.SendFailed => return
+        NetError.RecvFailed => return
+        NetError.Timeout => return
+    }
     net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
 }
 
 pub fn serve_proxy(port: u64, cfg: EgressConfig) needs { NetShim, std.sys.Stdio } fails { NetError } {
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
-    std.sys.Stdio.write_out("openhop-blood listening on 127.0.0.1:${port}\n") catch { _ => () }
+    std.sys.Stdio.write_out("openhop-blood listening on 127.0.0.1:${port} mode=${mode_name(cfg.mode)}\n") catch {
+        std.sys.IoError => return
+    }
     loop (served: u64 = 0, accept_fails: u64 = 0) {
         let client = net_accept(listener) catch {
-            _ => {
-                if accept_fails >= 32 {
-                    break
-                }
+            NetError.InitFailed => {
+                if accept_fails >= 32 { break }
+                continue(served, accept_fails + 1)
+            }
+            NetError.BindFailed => {
+                if accept_fails >= 32 { break }
+                continue(served, accept_fails + 1)
+            }
+            NetError.AcceptFailed => {
+                if accept_fails >= 32 { break }
+                continue(served, accept_fails + 1)
+            }
+            NetError.ConnectFailed => {
+                if accept_fails >= 32 { break }
+                continue(served, accept_fails + 1)
+            }
+            NetError.SendFailed => {
+                if accept_fails >= 32 { break }
+                continue(served, accept_fails + 1)
+            }
+            NetError.RecvFailed => {
+                if accept_fails >= 32 { break }
+                continue(served, accept_fails + 1)
+            }
+            NetError.Timeout => {
+                if accept_fails >= 32 { break }
                 continue(served, accept_fails + 1)
             }
         }
         handle_proxy_client(client, cfg)
         continue(served + 1, 0)
     }
+}
+
+test "is_loopback_host rejects lookalike domains" {
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("127.0.1.1")
+    assert is_loopback_host("LOCALHOST.")
+    assert is_loopback_host("[::1]")
+    assert !is_loopback_host("127.evil.com")
+    assert !is_loopback_host("127.opencode.ai")
+    assert !is_loopback_host("127.0.0.999")
+}
+
+test "effective_proxy_scheme prefers entry scheme then config default" {
+    let cfg_http = EgressConfig {
+        mode: .Custom,
+        warp_scope: .Isolated,
+        custom_proxy: "127.0.0.1:8080",
+        custom_type: "http",
+        vpn_id: .None,
+    }
+    let bare = ProxyEntry { host: "127.0.0.1", port: 8080, user: "", password: "", scheme: "" }
+    let s5 = ProxyEntry { host: "127.0.0.1", port: 1080, user: "", password: "", scheme: "SOCKS5" }
+    let hp = ProxyEntry { host: "127.0.0.1", port: 8080, user: "", password: "", scheme: "HTTP" }
+    assert effective_proxy_scheme(bare, cfg_http) == .Http
+    assert effective_proxy_scheme(s5, cfg_http) == .Socks5
+    assert effective_proxy_scheme(hp, default_config()) == .Http
+}
+
+test "base64_encode encodes basic auth credentials" {
+    assert base64_encode("alice:secret")? == "YWxpY2U6c2VjcmV0"
+    assert base64_encode("a")? == "YQ=="
+    assert base64_encode("ab")? == "YWI="
+    assert base64_encode("")? == ""
 }

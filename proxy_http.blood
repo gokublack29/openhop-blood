@@ -29,14 +29,14 @@ pub fn ascii_lower(s: str) -> str {
             out.push_byte(b)
         }
     }
-    out.to_str() catch { _ => s.clone() }
+    out.to_str() catch { std.Malformed => s.clone() }
 }
 
 priv fn strip_header_crlf(s: str) -> str {
     s.replace("\r", " ").replace("\n", " ")
 }
 
-priv fn normalize_host(host: str) -> str {
+pub fn normalize_host(host: str) -> str {
     let h = ascii_lower(host.trim().replace("[", "").replace("]", ""))
     if h.ends_with(".") {
         h[0..(h.len() - 1)].clone()
@@ -160,18 +160,43 @@ pub fn parse_http_head(raw: str) -> ParsedRequest fails { RequestError } {
     }
 }
 
+pub fn is_http_2xx_status(raw: str) -> bool {
+    let lines = raw.lines()
+    if lines.is_empty() {
+        return false
+    }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 {
+        return false
+    }
+    let proto = parts[0]
+    if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
+        return false
+    }
+    let code = std.num.parse_u64(parts[1]) catch {
+        std.Malformed => return false
+        std.Overflow => return false
+    }
+    code >= 200 && code < 300
+}
+
 pub fn build_error_response(code: u64, reason: str) -> str {
     let safe_reason = strip_header_crlf(reason)
     "HTTP/1.1 ${code} ${safe_reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 }
 
 pub fn build_connect_request(host: str, port: u64, auth_header: Option<str>) -> str {
-    let safe_host = strip_header_crlf(host)
+    let safe_host = strip_header_crlf(host).replace(" ", "")
+    let target = if safe_host.contains(":") && !safe_host.starts_with("[") {
+        "[${safe_host}]:${port}"
+    } else {
+        "${safe_host}:${port}"
+    }
     let auth = match auth_header {
         .Some(v) if !v.is_empty() => "Proxy-Authorization: Basic ${strip_header_crlf(v)}\r\n"
         _ => ""
     }
-    "CONNECT ${safe_host}:${port} HTTP/1.1\r\nHost: ${safe_host}:${port}\r\n${auth}Proxy-Connection: Keep-Alive\r\n\r\n"
+    "CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}Proxy-Connection: Keep-Alive\r\n\r\n"
 }
 
 pub fn route_budget_ms(cfg: EgressConfig) -> u64 {
@@ -204,6 +229,19 @@ test "parse_http_head parses CONNECT IPv6 and mixed-case Content-Length" {
         RequestError.MissingHost => false
     }
     assert bad
+}
+
+test "build_connect_request brackets IPv6 hosts" {
+    let req = build_connect_request("::1", 443, .None)
+    assert req.starts_with("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n")
+}
+
+test "is_http_2xx_status checks status line strictly" {
+    assert is_http_2xx_status("HTTP/1.1 200 Connection Established\r\n\r\n")
+    assert is_http_2xx_status("HTTP/1.0 200 OK\r\n\r\n")
+    assert !is_http_2xx_status("HTTP/1.1 407 Proxy Authentication Required\r\nX-Note: 200\r\n\r\n")
+    assert !is_http_2xx_status("HTTP/1.1 502 Bad Gateway\r\nX-Code: 200\r\n\r\n")
+    assert !is_http_2xx_status("200 OK")
 }
 
 test "route budgets stay bounded well below 90s python hang" {

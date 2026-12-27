@@ -1,5 +1,73 @@
 namespace openhop_blood
 
+@derive(Copy, std.Eq)
+pub enum CliError {
+    BadArgs,
+}
+
+@derive(std.Eq)
+pub struct ServeOptions {
+    pub port: u64,
+    pub config_path: Option<str>,
+    pub cfg: EgressConfig,
+}
+
+pub fn parse_serve_args(args: Vec<str>, default_port: u64) -> ServeOptions fails { CliError } {
+    let port: u64 = default_port
+    let cfg = default_config()
+    let config_path: Option<str> = .None
+    let saw_cfg_flag = false
+    let i: u64 = 1
+    loop (idx: u64 = i) {
+        if idx >= args.len() {
+            break
+        }
+        let arg = args[idx]
+        if arg == "--mode" && idx + 1 < args.len() {
+            let .Some(m) = parse_mode_name(args[idx + 1]) else {
+                fail .BadArgs
+            }
+            cfg.mode = m
+            saw_cfg_flag = true
+            continue(idx + 2)
+        }
+        if arg == "--custom-proxy" && idx + 1 < args.len() {
+            cfg.custom_proxy = args[idx + 1].clone()
+            saw_cfg_flag = true
+            continue(idx + 2)
+        }
+        if arg == "--custom-type" && idx + 1 < args.len() {
+            let t = ascii_lower(args[idx + 1].trim())
+            if t != "socks5" && t != "http" {
+                fail .BadArgs
+            }
+            cfg.custom_type = t
+            saw_cfg_flag = true
+            continue(idx + 2)
+        }
+        if arg == "--config" && idx + 1 < args.len() {
+            config_path = .Some(args[idx + 1].clone())
+            continue(idx + 2)
+        }
+        if !arg.starts_with("--") {
+            let p = std.num.parse_u64(arg) catch {
+                std.Malformed => fail .BadArgs
+                std.Overflow => fail .BadArgs
+            }
+            if p == 0 || p >= 65536 {
+                fail .BadArgs
+            }
+            port = p
+            continue(idx + 1)
+        }
+        fail .BadArgs
+    }
+    if config_path.is_some() && saw_cfg_flag {
+        fail .BadArgs
+    }
+    ServeOptions { port: port, config_path: config_path, cfg: cfg }
+}
+
 pub fn format_status() -> str {
     let cfg = default_config()
     let mode = mode_name(cfg.mode)
@@ -29,7 +97,10 @@ pub fn run_cli(args: Vec<str>) -> str {
         return "host=${args[1]} opencode_pinned=${pinned}\n"
     }
     if cmd == "check-limit" && args.len() >= 3 {
-        let ms = std.num.parse_u64(args[2]) catch { _ => 0 }
+        let ms = std.num.parse_u64(args[2]) catch {
+            std.Malformed => 0
+            std.Overflow => 0
+        }
         let limited = is_free_limit(args[1], "")
         let wait_s = free_limit_wait_seconds(ms)
         let gs = new_guard_state()
@@ -45,28 +116,88 @@ pub fn run_cli(args: Vec<str>) -> str {
         return "first=${action_name(act)} next=${action_name(next)}\n"
     }
     if cmd == "parse-http" && args.len() >= 2 {
-        let req = parse_http_head(args[1]) catch { _ => return "bad http\n" }
+        let req = parse_http_head(args[1]) catch {
+            RequestError.Empty => return "bad http\n"
+            RequestError.MalformedRequestLine => return "bad http\n"
+            RequestError.BadPort => return "bad http\n"
+            RequestError.BadContentLength => return "bad http\n"
+            RequestError.MissingHost => return "bad http\n"
+        }
         return "ok method=${req.method} host=${req.host} port=${req.port}\n"
     }
-    "openhop-blood 0.1.0\ncommands: status | serve [port] | proxy-parse <spec> | route-check <host> | check-limit <type> <ms> | bridge-demo <ses_id> | parse-http <head>\n"
+    "openhop-blood 0.1.0\ncommands: status | serve [port] [--mode warp|tor|custom|vpn] [--custom-proxy <spec>] [--custom-type socks5|http] [--config <path>] | ipc [port] | proxy-parse <spec> | route-check <host> | check-limit <type> <ms> | bridge-demo <ses_id> | parse-http <head>\n"
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemEnv, NetShim } {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, NetShim } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "serve" {
-            let port = if args.len() >= 2 {
-                std.num.parse_u64(args[1]) catch { _ => SERVICE_PROXY_PORT }
-            } else {
-                SERVICE_PROXY_PORT
+            let opts = parse_serve_args(args, SERVICE_PROXY_PORT) catch {
+                CliError.BadArgs => return 2
             }
-            serve_proxy(port, default_config()) catch { _ => return 1 }
+            let cfg = match opts.config_path {
+                .Some(path) => load_config_json(path) catch {
+                    std.sys.IoError => return 3
+                    std.Malformed => return 3
+                    std.json.Bad => return 3
+                }
+                .None => opts.cfg
+            }
+            serve_proxy(opts.port, cfg) catch {
+                NetError.InitFailed => return 1
+                NetError.BindFailed => return 1
+                NetError.AcceptFailed => return 1
+                NetError.ConnectFailed => return 1
+                NetError.SendFailed => return 1
+                NetError.RecvFailed => return 1
+                NetError.Timeout => return 1
+            }
+            return 0
+        }
+        if !args.is_empty() && args[0] == "ipc" {
+            let port = if args.len() >= 2 {
+                let p = std.num.parse_u64(args[1]) catch {
+                    std.Malformed => return 2
+                    std.Overflow => return 2
+                }
+                if p == 0 || p >= 65536 {
+                    return 2
+                }
+                p
+            } else {
+                EXTRAS_PORT
+            }
+            serve_ipc(port) catch {
+                NetError.InitFailed => return 1
+                NetError.BindFailed => return 1
+                NetError.AcceptFailed => return 1
+                NetError.ConnectFailed => return 1
+                NetError.SendFailed => return 1
+                NetError.RecvFailed => return 1
+                NetError.Timeout => return 1
+            }
             return 0
         }
         let out = run_cli(args)
-        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+        std.sys.Stdio.write_out(out) catch {
+            std.sys.IoError => return 1
+        }
         0
     }
+}
+
+test "parse_serve_args parses positional port and flags" {
+    let a = parse_serve_args(["serve", "42988", "--mode", "custom", "--custom-proxy", "127.0.0.1:49999", "--custom-type", "http"], SERVICE_PROXY_PORT)?
+    assert a.port == 42988 && a.cfg.mode == .Custom && a.cfg.custom_proxy == "127.0.0.1:49999" && a.cfg.custom_type == "http"
+    let b = parse_serve_args(["serve"], SERVICE_PROXY_PORT)?
+    assert b.port == SERVICE_PROXY_PORT && b.cfg.mode == .Warp
+    let conflict = try {
+        let _ = parse_serve_args(["serve", "--config", "cfg.json", "--mode", "tor"], SERVICE_PROXY_PORT)?
+        false
+    } catch {
+        CliError.BadArgs => true
+    }
+    assert conflict
 }
 
 test "cli status and route-check work" {

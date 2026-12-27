@@ -35,6 +35,21 @@ pub struct EgressConfig {
     pub vpn_id: Option<str> = .None,
 }
 
+@derive(Copy, std.Eq)
+pub enum ProxyScheme {
+    Socks5,
+    Http,
+}
+
+@derive(std.Eq)
+priv struct RawProxyParts {
+    host: str,
+    port_s: str,
+    user: str,
+    password: str,
+    scheme: str,
+}
+
 @derive(std.Eq)
 pub struct ProxyEntry {
     pub host: str,
@@ -61,6 +76,26 @@ pub fn mode_name(m: EgressMode) -> str {
         .Custom => "custom"
         .Vpn => "vpn"
     }
+}
+
+pub fn parse_mode_name(s: str) -> Option<EgressMode> {
+    let low = ascii_lower(s.trim())
+    if low == "warp" {
+        .Some(.Warp)
+    } else if low == "tor" {
+        .Some(.Tor)
+    } else if low == "custom" {
+        .Some(.Custom)
+    } else if low == "vpn" {
+        .Some(.Vpn)
+    } else {
+        .None
+    }
+}
+
+pub fn load_config_json(path: str) -> EgressConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Fs.read_text(path)?
+    std.json.decode<EgressConfig>(raw)?
 }
 
 priv fn normalize_scheme(raw: str) -> str {
@@ -91,7 +126,10 @@ priv fn parse_port(s: str) -> Option<u64> {
     if !is_all_digits(s) {
         return .None
     }
-    let p = std.num.parse_u64(s) catch { _ => return .None }
+    let p = std.num.parse_u64(s) catch {
+        std.Malformed => return .None
+        std.Overflow => return .None
+    }
     if p > 0 && p < 65536 {
         .Some(p)
     } else {
@@ -109,15 +147,21 @@ priv fn last_colon(s: str) -> Option<u64> {
     found
 }
 
-priv fn parse_entry(host: str, port_s: str, user: str, password: str, scheme: str) -> Option<ProxyEntry> {
-    let h = host.trim()
+priv fn parse_entry(parts: RawProxyParts) -> Option<ProxyEntry> {
+    let h = parts.host.trim()
     if h.is_empty() {
         return .None
     }
-    let .Some(port) = parse_port(port_s.trim()) else {
+    let .Some(port) = parse_port(parts.port_s.trim()) else {
         return .None
     }
-    .Some(ProxyEntry { host: h, port: port, user: user.clone(), password: password.clone(), scheme: scheme.clone() })
+    .Some(ProxyEntry {
+        host: h,
+        port: port,
+        user: parts.user.clone(),
+        password: parts.password.clone(),
+        scheme: parts.scheme.clone(),
+    })
 }
 
 pub fn parse_proxy_item(raw: str) -> Option<ProxyEntry> {
@@ -128,7 +172,7 @@ pub fn parse_proxy_item(raw: str) -> Option<ProxyEntry> {
     let scheme: str = ""
     let rest = clean.clone()
     if clean.contains("://") {
-        let sep = clean.find("://") catch { _ => return .None }
+        let sep = clean.find("://") catch { std.NotFound => return .None }
         let norm = normalize_scheme(clean[0..sep])
         if norm.is_empty() {
             return .None
@@ -142,11 +186,11 @@ pub fn parse_proxy_item(raw: str) -> Option<ProxyEntry> {
     let user: str = ""
     let password: str = ""
     if rest.contains("@") {
-        let at_idx = rest.find("@") catch { _ => return .None }
+        let at_idx = rest.find("@") catch { std.NotFound => return .None }
         let creds = rest[0..at_idx].clone()
         rest = rest[(at_idx + 1)..rest.len()].clone()
         if creds.contains(":") {
-            let c_idx = creds.find(":") catch { _ => return .None }
+            let c_idx = creds.find(":") catch { std.NotFound => return .None }
             user = creds[0..c_idx].clone()
             password = creds[(c_idx + 1)..creds.len()].clone()
         } else {
@@ -154,18 +198,18 @@ pub fn parse_proxy_item(raw: str) -> Option<ProxyEntry> {
         }
     }
     if rest.starts_with("[") {
-        let close = rest.find("]") catch { _ => return .None }
+        let close = rest.find("]") catch { std.NotFound => return .None }
         let host = rest[1..close].clone()
         let tail = rest[(close + 1)..rest.len()].clone()
         let port_s = if tail.starts_with(":") { tail[1..tail.len()].clone() } else { tail }
-        return parse_entry(host, port_s, user, password, scheme)
+        return parse_entry(RawProxyParts { host: host, port_s: port_s, user: user, password: password, scheme: scheme })
     }
     let parts = rest.split(":")
     if parts.len() == 1 {
-        return parse_entry("127.0.0.1", parts[0], user, password, scheme)
+        return parse_entry(RawProxyParts { host: "127.0.0.1", port_s: parts[0].clone(), user: user, password: password, scheme: scheme })
     }
     if parts.len() == 2 {
-        return parse_entry(parts[0], parts[1], user, password, scheme)
+        return parse_entry(RawProxyParts { host: parts[0].clone(), port_s: parts[1].clone(), user: user, password: password, scheme: scheme })
     }
     if parts.len() >= 4 && !rest.contains("::") && user.is_empty() {
         let p1_ok = parse_port(parts[1]).is_some()
@@ -174,19 +218,37 @@ pub fn parse_proxy_item(raw: str) -> Option<ProxyEntry> {
             for i in 3..parts.len() {
                 pw_parts.push(parts[i].clone())
             }
-            return parse_entry(parts[0], parts[1], parts[2].clone(), std.text.join(pw_parts, ":"), scheme)
+            return parse_entry(RawProxyParts {
+                host: parts[0].clone(),
+                port_s: parts[1].clone(),
+                user: parts[2].clone(),
+                password: std.text.join(pw_parts, ":"),
+                scheme: scheme,
+            })
         }
         let n = parts.len()
         let pw_parts: Vec<str> = []
         for i in 1..(n - 2) {
             pw_parts.push(parts[i].clone())
         }
-        return parse_entry(parts[n - 2], parts[n - 1], parts[0].clone(), std.text.join(pw_parts, ":"), scheme)
+        return parse_entry(RawProxyParts {
+            host: parts[n - 2].clone(),
+            port_s: parts[n - 1].clone(),
+            user: parts[0].clone(),
+            password: std.text.join(pw_parts, ":"),
+            scheme: scheme,
+        })
     }
     let .Some(colon) = last_colon(rest) else {
         return .None
     }
-    parse_entry(rest[0..colon], rest[(colon + 1)..rest.len()], user, password, scheme)
+    parse_entry(RawProxyParts {
+        host: rest[0..colon].clone(),
+        port_s: rest[(colon + 1)..rest.len()].clone(),
+        user: user,
+        password: password,
+        scheme: scheme,
+    })
 }
 
 pub fn proxy_label(entry: ProxyEntry) -> str {

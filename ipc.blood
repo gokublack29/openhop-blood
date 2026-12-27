@@ -1,0 +1,246 @@
+namespace openhop_blood
+
+@derive(std.Eq, std.Json)
+pub struct WaitReq {
+    pub sid: str,
+    pub attempt: u64 = 0,
+    pub now_s: u64 = 0,
+    pub can_help: bool = true,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WaitResp {
+    pub action: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct GoReq {
+    pub sids: Vec<str>,
+    pub now_s: u64 = 0,
+}
+
+@derive(std.Eq, std.Json)
+pub struct GoResp {
+    pub released: Vec<str>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct StopReq {
+    pub sid: str,
+    pub now_s: u64 = 0,
+    pub ended: bool = true,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct OkResp {
+    pub ok: bool,
+}
+
+priv fn http_json_response(code: u64, reason: str, body: str) -> str {
+    let body_len = std.bytes.of_str(body).len()
+    "HTTP/1.1 ${code} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn split_head_body(raw: str) -> (str, str) {
+    if raw.contains("\r\n\r\n") {
+        let sep = raw.find("\r\n\r\n") catch { std.NotFound => return (raw.clone(), "") }
+        return (raw[0..sep].clone(), raw[(sep + 4)..raw.len()].clone())
+    }
+    if raw.contains("\n\n") {
+        let sep = raw.find("\n\n") catch { std.NotFound => return (raw.clone(), "") }
+        return (raw[0..sep].clone(), raw[(sep + 2)..raw.len()].clone())
+    }
+    (raw.clone(), "")
+}
+
+pub fn handle_ipc_request(raw: str, mut br: BridgeState) -> str {
+    let (head, body) = split_head_body(raw)
+    let lines = head.lines()
+    if lines.is_empty() {
+        return http_json_response(400, "Bad Request", "{\"error\":\"empty\"}")
+    }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 {
+        return http_json_response(400, "Bad Request", "{\"error\":\"malformed\"}")
+    }
+    let method = parts[0]
+    let path = parts[1]
+    let has_origin = false
+    let is_json = false
+    for i in 1..lines.len() {
+        let low = ascii_lower(lines[i].trim())
+        if low.starts_with("origin:") {
+            has_origin = true
+        }
+        if low.starts_with("content-type:") {
+            let val = low[13..low.len()].trim()
+            if val == "application/json" || val.starts_with("application/json;") {
+                is_json = true
+            }
+        }
+    }
+    if has_origin {
+        return http_json_response(403, "Forbidden", "{\"error\":\"origin rejected\"}")
+    }
+    if method == "POST" && !is_json {
+        return http_json_response(415, "Unsupported Media Type", "{\"error\":\"json required\"}")
+    }
+    if method == "GET" && path == "/health" {
+        return http_json_response(200, "OK", std.json.encode(OkResp { ok: true }))
+    }
+    if method == "GET" && path == "/chat/state" {
+        return http_json_response(200, "OK", std.json.encode(br))
+    }
+    if method == "POST" && path == "/chat/wait" {
+        let req = std.json.decode<WaitReq>(body) catch {
+            std.json.Bad => return http_json_response(400, "Bad Request", "{\"error\":\"bad json\"}")
+        }
+        let act = poll(mut br, req.sid, req.attempt, req.now_s, req.can_help)
+        return http_json_response(200, "OK", std.json.encode(WaitResp { action: action_name(act) }))
+    }
+    if method == "POST" && path == "/chat/go" {
+        let req = std.json.decode<GoReq>(body) catch {
+            std.json.Bad => return http_json_response(400, "Bad Request", "{\"error\":\"bad json\"}")
+        }
+        let released = let_go(mut br, req.sids, req.now_s)
+        return http_json_response(200, "OK", std.json.encode(GoResp { released: released }))
+    }
+    if method == "POST" && path == "/chat/stop" {
+        let req = std.json.decode<StopReq>(body) catch {
+            std.json.Bad => return http_json_response(400, "Bad Request", "{\"error\":\"bad json\"}")
+        }
+        stop_hold(mut br, req.sid, req.now_s, req.ended)
+        return http_json_response(200, "OK", std.json.encode(OkResp { ok: true }))
+    }
+    http_json_response(404, "Not Found", "{\"error\":\"not found\"}")
+}
+
+priv fn recv_ipc_request(sock: Socket, timeout_ms: u64) -> str needs { NetShim } fails { NetError } {
+    let raw = net_recv_head(sock, 65536, timeout_ms)?
+    let (head, body) = split_head_body(raw)
+    let want: u64 = 0
+    let saw_cl = false
+    let lines = head.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        let low = ascii_lower(line)
+        if low.starts_with("transfer-encoding:") {
+            fail .RecvFailed
+        }
+        if low.starts_with("content-length:") {
+            if saw_cl {
+                fail .RecvFailed
+            }
+            saw_cl = true
+            let colon = line.find(":") catch { std.NotFound => fail .RecvFailed }
+            let val_s = line[(colon + 1)..line.len()].trim()
+            want = std.num.parse_u64(val_s) catch {
+                std.Malformed => fail .RecvFailed
+                std.Overflow => fail .RecvFailed
+            }
+        }
+    }
+    if want > 65536 {
+        fail .RecvFailed
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(body)
+    let scratch: Vec<u8> = Vec.filled(4096, 0u8)
+    loop (got: u64 = out.len()) {
+        if got >= want {
+            break
+        }
+        let left = want - got
+        let cap = if left < 4096 { left } else { 4096 }
+        let n = net_recv_once(sock, mut scratch[0..cap], timeout_ms)?
+        if n == 0 {
+            fail .RecvFailed
+        }
+        out.push_bytes(scratch[0..n])
+        continue(got + n)
+    }
+    let full_body = out.to_str() catch { std.Malformed => fail .RecvFailed }
+    "${head}\r\n\r\n${full_body}"
+}
+
+pub fn serve_ipc(port: u64) needs { NetShim, std.sys.Stdio } fails { NetError } {
+    let listener = net_listen_loopback(port)?
+    defer net_close(listener)
+    let br = new_bridge()
+    std.sys.Stdio.write_out("openhop-blood ipc listening on 127.0.0.1:${port}\n") catch {
+        std.sys.IoError => return
+    }
+    loop (accept_fails: u64 = 0) {
+        let client = net_accept(listener) catch {
+            NetError.InitFailed => {
+                if accept_fails >= 32 { break }
+                continue(accept_fails + 1)
+            }
+            NetError.BindFailed => {
+                if accept_fails >= 32 { break }
+                continue(accept_fails + 1)
+            }
+            NetError.AcceptFailed => {
+                if accept_fails >= 32 { break }
+                continue(accept_fails + 1)
+            }
+            NetError.ConnectFailed => {
+                if accept_fails >= 32 { break }
+                continue(accept_fails + 1)
+            }
+            NetError.SendFailed => {
+                if accept_fails >= 32 { break }
+                continue(accept_fails + 1)
+            }
+            NetError.RecvFailed => {
+                if accept_fails >= 32 { break }
+                continue(accept_fails + 1)
+            }
+            NetError.Timeout => {
+                if accept_fails >= 32 { break }
+                continue(accept_fails + 1)
+            }
+        }
+        let req = recv_ipc_request(client, 5000) catch {
+            NetError.InitFailed => { net_close(client); continue(0) }
+            NetError.BindFailed => { net_close(client); continue(0) }
+            NetError.AcceptFailed => { net_close(client); continue(0) }
+            NetError.ConnectFailed => { net_close(client); continue(0) }
+            NetError.SendFailed => { net_close(client); continue(0) }
+            NetError.RecvFailed => { net_close(client); continue(0) }
+            NetError.Timeout => { net_close(client); continue(0) }
+        }
+        let resp = handle_ipc_request(req, mut br)
+        net_send_str(client, resp) catch {
+            NetError.InitFailed => { net_close(client); continue(0) }
+            NetError.BindFailed => { net_close(client); continue(0) }
+            NetError.AcceptFailed => { net_close(client); continue(0) }
+            NetError.ConnectFailed => { net_close(client); continue(0) }
+            NetError.SendFailed => { net_close(client); continue(0) }
+            NetError.RecvFailed => { net_close(client); continue(0) }
+            NetError.Timeout => { net_close(client); continue(0) }
+        }
+        net_close(client)
+        continue(0)
+    }
+}
+
+test "ipc endpoints run wait -> go -> stop lifecycle" {
+    let br = new_bridge()
+    let r0 = handle_ipc_request("GET /health HTTP/1.1\r\n\r\n", mut br)
+    assert r0.starts_with("HTTP/1.1 200 OK") && r0.contains("\"ok\":true")
+    let csrf = handle_ipc_request("POST /chat/stop HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"now_s\":103,\"ended\":true}", mut br)
+    assert csrf.starts_with("HTTP/1.1 403 Forbidden")
+    let bad_ct = handle_ipc_request("POST /chat/stop HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n{\"sid\":\"ses_ipc12345\",\"now_s\":103,\"ended\":true}", mut br)
+    assert bad_ct.starts_with("HTTP/1.1 415 Unsupported Media Type")
+    let r1 = handle_ipc_request("POST /chat/wait HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"attempt\":1,\"now_s\":100,\"can_help\":true}", mut br)
+    assert r1.contains("\"action\":\"wait\"")
+    let r2 = handle_ipc_request("POST /chat/go HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sids\":[\"ses_ipc12345\"],\"now_s\":101}", mut br)
+    assert r2.contains("ses_ipc12345")
+    let r3 = handle_ipc_request("POST /chat/wait HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"attempt\":1,\"now_s\":102,\"can_help\":true}", mut br)
+    assert r3.contains("\"action\":\"go\"")
+    let r4 = handle_ipc_request("POST /chat/stop HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"now_s\":103,\"ended\":true}", mut br)
+    assert r4.starts_with("HTTP/1.1 200 OK")
+    let r5 = handle_ipc_request("GET /nope HTTP/1.1\r\n\r\n", mut br)
+    assert r5.starts_with("HTTP/1.1 404 Not Found")
+}
