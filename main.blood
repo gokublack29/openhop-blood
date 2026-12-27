@@ -52,7 +52,7 @@ pub fn run_cli(args: Vec<str>) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemEnv, Winsock } {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, NetShim } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "serve" {
             let port = if args.len() >= 2 {

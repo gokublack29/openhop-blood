@@ -4,7 +4,7 @@ Package {
     entry: "openhop_blood.main"
     ffi: Ffi {
         symbols: [
-            "oh_wsa_init",
+            "oh_net_init",
             "oh_listen_loopback",
             "oh_accept",
             "oh_connect_timeout",
@@ -15,9 +15,17 @@ Package {
             "oh_shutdown_wr",
             "oh_close",
         ]
+        common: Link {
+            c_sources: ["ffi/net_shim.c"]
+        }
         windows: Link {
-            c_sources: ["ffi/winsock_shim.c"]
             libs: ["ws2_32"]
+        }
+        linux: Link {
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            ld_flags: ["-pthread"]
         }
     }
 }

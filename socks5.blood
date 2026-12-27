@@ -59,7 +59,7 @@ pub fn socks5_open_tunnel(
     user: str,
     password: str,
     timeout_ms: u64,
-) -> Socket needs { Winsock } fails { NetError, SocksError } {
+) -> Socket needs { NetShim } fails { NetError, SocksError } {
     let sock = net_connect(proxy_host, proxy_port, timeout_ms)?
     let has_auth = !user.is_empty()
     let greeting = socks5_build_greeting(has_auth)

@@ -10,7 +10,7 @@ pub enum RouteError {
     UpstreamDown,
 }
 
-pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { Winsock } fails { RouteError } {
+pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { NetShim } fails { RouteError } {
     if host == "127.0.0.1" || host == "localhost" || host == "::1" {
         return net_connect(host, port, 3000) catch { _ => fail .UpstreamDown }
     }
@@ -63,7 +63,7 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
     }
 }
 
-pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { Winsock } {
+pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { NetShim } {
     defer net_close(client)
     let raw = net_recv_head(client, 65536, 5000) catch { _ => return }
     let req = parse_http_head(raw) catch {
@@ -92,7 +92,7 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { Winsock } 
     net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
 }
 
-pub fn serve_proxy(port: u64, cfg: EgressConfig) needs { Winsock, std.sys.Stdio } fails { NetError } {
+pub fn serve_proxy(port: u64, cfg: EgressConfig) needs { NetShim, std.sys.Stdio } fails { NetError } {
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
     std.sys.Stdio.write_out("openhop-blood listening on 127.0.0.1:${port}\n") catch { _ => () }
