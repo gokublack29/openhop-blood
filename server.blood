@@ -244,75 +244,79 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
 }
 
 pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Fs, std.sys.Stdio } {
-    defer net_close(client)
     let raw = net_recv_head(client, 65536, 5000) catch {
-        NetError.InitFailed => return
-        NetError.BindFailed => return
-        NetError.AcceptFailed => return
-        NetError.ConnectFailed => return
-        NetError.SendFailed => return
-        NetError.RecvFailed => return
-        NetError.Timeout => return
+        NetError.InitFailed => { net_close(client); return }
+        NetError.BindFailed => { net_close(client); return }
+        NetError.AcceptFailed => { net_close(client); return }
+        NetError.ConnectFailed => { net_close(client); return }
+        NetError.SendFailed => { net_close(client); return }
+        NetError.RecvFailed => { net_close(client); return }
+        NetError.Timeout => { net_close(client); return }
     }
     let req = parse_http_head(raw) catch {
         RequestError.Empty => {
             net_send_str(client, build_error_response(400, "Bad Request")) catch {
-                NetError.InitFailed => return
-                NetError.BindFailed => return
-                NetError.AcceptFailed => return
-                NetError.ConnectFailed => return
-                NetError.SendFailed => return
-                NetError.RecvFailed => return
-                NetError.Timeout => return
+                NetError.InitFailed => { net_close(client); return }
+                NetError.BindFailed => { net_close(client); return }
+                NetError.AcceptFailed => { net_close(client); return }
+                NetError.ConnectFailed => { net_close(client); return }
+                NetError.SendFailed => { net_close(client); return }
+                NetError.RecvFailed => { net_close(client); return }
+                NetError.Timeout => { net_close(client); return }
             }
+            net_close(client)
             return
         }
         RequestError.MalformedRequestLine => {
             net_send_str(client, build_error_response(400, "Bad Request")) catch {
-                NetError.InitFailed => return
-                NetError.BindFailed => return
-                NetError.AcceptFailed => return
-                NetError.ConnectFailed => return
-                NetError.SendFailed => return
-                NetError.RecvFailed => return
-                NetError.Timeout => return
+                NetError.InitFailed => { net_close(client); return }
+                NetError.BindFailed => { net_close(client); return }
+                NetError.AcceptFailed => { net_close(client); return }
+                NetError.ConnectFailed => { net_close(client); return }
+                NetError.SendFailed => { net_close(client); return }
+                NetError.RecvFailed => { net_close(client); return }
+                NetError.Timeout => { net_close(client); return }
             }
+            net_close(client)
             return
         }
         RequestError.BadPort => {
             net_send_str(client, build_error_response(400, "Bad Request")) catch {
-                NetError.InitFailed => return
-                NetError.BindFailed => return
-                NetError.AcceptFailed => return
-                NetError.ConnectFailed => return
-                NetError.SendFailed => return
-                NetError.RecvFailed => return
-                NetError.Timeout => return
+                NetError.InitFailed => { net_close(client); return }
+                NetError.BindFailed => { net_close(client); return }
+                NetError.AcceptFailed => { net_close(client); return }
+                NetError.ConnectFailed => { net_close(client); return }
+                NetError.SendFailed => { net_close(client); return }
+                NetError.RecvFailed => { net_close(client); return }
+                NetError.Timeout => { net_close(client); return }
             }
+            net_close(client)
             return
         }
         RequestError.BadContentLength => {
             net_send_str(client, build_error_response(400, "Bad Request")) catch {
-                NetError.InitFailed => return
-                NetError.BindFailed => return
-                NetError.AcceptFailed => return
-                NetError.ConnectFailed => return
-                NetError.SendFailed => return
-                NetError.RecvFailed => return
-                NetError.Timeout => return
+                NetError.InitFailed => { net_close(client); return }
+                NetError.BindFailed => { net_close(client); return }
+                NetError.AcceptFailed => { net_close(client); return }
+                NetError.ConnectFailed => { net_close(client); return }
+                NetError.SendFailed => { net_close(client); return }
+                NetError.RecvFailed => { net_close(client); return }
+                NetError.Timeout => { net_close(client); return }
             }
+            net_close(client)
             return
         }
         RequestError.MissingHost => {
             net_send_str(client, build_error_response(400, "Bad Request")) catch {
-                NetError.InitFailed => return
-                NetError.BindFailed => return
-                NetError.AcceptFailed => return
-                NetError.ConnectFailed => return
-                NetError.SendFailed => return
-                NetError.RecvFailed => return
-                NetError.Timeout => return
+                NetError.InitFailed => { net_close(client); return }
+                NetError.BindFailed => { net_close(client); return }
+                NetError.AcceptFailed => { net_close(client); return }
+                NetError.ConnectFailed => { net_close(client); return }
+                NetError.SendFailed => { net_close(client); return }
+                NetError.RecvFailed => { net_close(client); return }
+                NetError.Timeout => { net_close(client); return }
             }
+            net_close(client)
             return
         }
     }
@@ -323,64 +327,73 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) n
     let upstream = open_upstream_with_index(cfg, req.host, req.port, start_index) catch {
         RouteError.NoRealIp => {
             std.sys.Stdio.write_out("route 503 fail-closed ${req.host}:${req.port}\n") catch {
-                std.sys.IoError => return
+                std.sys.IoError => { net_close(client); return }
             }
             net_send_str(client, build_error_response(503, NO_REAL_IP_MSG)) catch {
-                NetError.InitFailed => return
-                NetError.BindFailed => return
-                NetError.AcceptFailed => return
-                NetError.ConnectFailed => return
-                NetError.SendFailed => return
-                NetError.RecvFailed => return
-                NetError.Timeout => return
+                NetError.InitFailed => { net_close(client); return }
+                NetError.BindFailed => { net_close(client); return }
+                NetError.AcceptFailed => { net_close(client); return }
+                NetError.ConnectFailed => { net_close(client); return }
+                NetError.SendFailed => { net_close(client); return }
+                NetError.RecvFailed => { net_close(client); return }
+                NetError.Timeout => { net_close(client); return }
             }
+            net_close(client)
             return
         }
         RouteError.UpstreamDown => {
             std.sys.Stdio.write_out("route 503 down ${req.host}:${req.port}\n") catch {
-                std.sys.IoError => return
+                std.sys.IoError => { net_close(client); return }
             }
             net_send_str(client, build_error_response(503, "Upstream unavailable")) catch {
-                NetError.InitFailed => return
-                NetError.BindFailed => return
-                NetError.AcceptFailed => return
-                NetError.ConnectFailed => return
-                NetError.SendFailed => return
-                NetError.RecvFailed => return
-                NetError.Timeout => return
+                NetError.InitFailed => { net_close(client); return }
+                NetError.BindFailed => { net_close(client); return }
+                NetError.AcceptFailed => { net_close(client); return }
+                NetError.ConnectFailed => { net_close(client); return }
+                NetError.SendFailed => { net_close(client); return }
+                NetError.RecvFailed => { net_close(client); return }
+                NetError.Timeout => { net_close(client); return }
             }
+            net_close(client)
             return
         }
     }
     if is_opencode_host(req.host) {
         std.sys.Stdio.write_out("route ok ${req.method} ${req.host}:${req.port} mode=${mode_name(cfg.mode)}\n") catch {
-            std.sys.IoError => return
+            std.sys.IoError => { net_close(upstream); net_close(client); return }
         }
     }
-    defer net_close(upstream)
     if req.method == "CONNECT" {
         net_send_str(client, "HTTP/1.1 200 Connection Established\r\n\r\n") catch {
-            NetError.InitFailed => return
-            NetError.BindFailed => return
-            NetError.AcceptFailed => return
-            NetError.ConnectFailed => return
-            NetError.SendFailed => return
-            NetError.RecvFailed => return
-            NetError.Timeout => return
+            NetError.InitFailed => { net_close(upstream); net_close(client); return }
+            NetError.BindFailed => { net_close(upstream); net_close(client); return }
+            NetError.AcceptFailed => { net_close(upstream); net_close(client); return }
+            NetError.ConnectFailed => { net_close(upstream); net_close(client); return }
+            NetError.SendFailed => { net_close(upstream); net_close(client); return }
+            NetError.RecvFailed => { net_close(upstream); net_close(client); return }
+            NetError.Timeout => { net_close(upstream); net_close(client); return }
         }
-        net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
+        if !net_relay_async(client, upstream, RELAY_IDLE_TICKS_MAX * RELAY_POLL_MS) {
+            net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
+            net_close(upstream)
+            net_close(client)
+        }
         return
     }
     net_send_str(upstream, raw) catch {
-        NetError.InitFailed => return
-        NetError.BindFailed => return
-        NetError.AcceptFailed => return
-        NetError.ConnectFailed => return
-        NetError.SendFailed => return
-        NetError.RecvFailed => return
-        NetError.Timeout => return
+        NetError.InitFailed => { net_close(upstream); net_close(client); return }
+        NetError.BindFailed => { net_close(upstream); net_close(client); return }
+        NetError.AcceptFailed => { net_close(upstream); net_close(client); return }
+        NetError.ConnectFailed => { net_close(upstream); net_close(client); return }
+        NetError.SendFailed => { net_close(upstream); net_close(client); return }
+        NetError.RecvFailed => { net_close(upstream); net_close(client); return }
+        NetError.Timeout => { net_close(upstream); net_close(client); return }
     }
-    net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
+    if !net_relay_async(client, upstream, RELAY_IDLE_TICKS_MAX * RELAY_POLL_MS) {
+        net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
+        net_close(upstream)
+        net_close(client)
+    }
 }
 
 pub fn serve_proxy(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Stdio, std.sys.Fs } fails { NetError } {

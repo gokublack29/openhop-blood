@@ -459,6 +459,99 @@ int32_t oh_shutdown_wr(uint64_t handle) {
     return oh_shutdown_raw((oh_sock_t)(handle - 1ULL)) == 0 ? 0 : -1;
 }
 
+#ifdef _WIN32
+static volatile LONG oh_active_relays = 0;
+#define OH_MAX_RELAYS 64
+
+struct oh_relay_args {
+    oh_sock_t client;
+    oh_sock_t upstream;
+    uint32_t idle_ms;
+};
+
+static void oh_run_relay(oh_sock_t client, oh_sock_t upstream, uint32_t idle_ms) {
+    char buf[16384];
+    int client_open = 1;
+    int upstream_open = 1;
+    uint64_t last_active = oh_now_ms();
+    while (client_open || upstream_open) {
+        if (oh_now_ms() - last_active >= (uint64_t)idle_ms) {
+            break;
+        }
+        int watch = (client_open ? 1 : 0) | (upstream_open ? 2 : 0);
+        int32_t ready = oh_poll_pair((uint64_t)client + 1ULL, (uint64_t)upstream + 1ULL, 2000U, watch);
+        if (ready < 0) {
+            break;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        last_active = oh_now_ms();
+        if ((ready & 1) != 0 && client_open) {
+            long n = (long)recv(client, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                client_open = 0;
+                oh_shutdown_raw(upstream);
+            } else if (oh_send_all((uint64_t)upstream + 1ULL, (const uint8_t *)buf, (size_t)n) < 0) {
+                break;
+            }
+        }
+        if ((ready & 2) != 0 && upstream_open) {
+            long n = (long)recv(upstream, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                upstream_open = 0;
+                oh_shutdown_raw(client);
+            } else if (oh_send_all((uint64_t)client + 1ULL, (const uint8_t *)buf, (size_t)n) < 0) {
+                break;
+            }
+        }
+    }
+    oh_close_raw(client);
+    oh_close_raw(upstream);
+}
+
+static DWORD WINAPI oh_relay_thread(LPVOID param) {
+    struct oh_relay_args *a = (struct oh_relay_args *)param;
+    oh_run_relay(a->client, a->upstream, a->idle_ms);
+    HeapFree(GetProcessHeap(), 0, a);
+    InterlockedDecrement(&oh_active_relays);
+    return 0;
+}
+
+int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_t idle_ms) {
+    if (client_handle == 0 || upstream_handle == 0) {
+        return -1;
+    }
+    if (InterlockedIncrement(&oh_active_relays) > OH_MAX_RELAYS) {
+        InterlockedDecrement(&oh_active_relays);
+        return -1;
+    }
+    struct oh_relay_args *a = (struct oh_relay_args *)HeapAlloc(GetProcessHeap(), 0, sizeof(struct oh_relay_args));
+    if (a == NULL) {
+        InterlockedDecrement(&oh_active_relays);
+        return -1;
+    }
+    a->client = (oh_sock_t)(client_handle - 1ULL);
+    a->upstream = (oh_sock_t)(upstream_handle - 1ULL);
+    a->idle_ms = idle_ms;
+    HANDLE th = CreateThread(NULL, 0, oh_relay_thread, a, 0, NULL);
+    if (th == NULL) {
+        HeapFree(GetProcessHeap(), 0, a);
+        InterlockedDecrement(&oh_active_relays);
+        return -1;
+    }
+    CloseHandle(th);
+    return 0;
+}
+#else
+int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_t idle_ms) {
+    (void)client_handle;
+    (void)upstream_handle;
+    (void)idle_ms;
+    return -1;
+}
+#endif
+
 void oh_close(uint64_t handle) {
     if (handle != 0) {
         oh_close_raw((oh_sock_t)(handle - 1ULL));

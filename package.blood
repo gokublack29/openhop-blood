@@ -15,6 +15,7 @@ Package {
             "oh_shutdown_wr",
             "oh_close",
             "oh_unix_seconds",
+            "oh_relay_async",
         ]
         common: Link {
             c_sources: ["ffi/net_shim.c"]
