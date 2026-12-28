@@ -322,6 +322,7 @@ pub fn serve_ipc(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim,
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
     let initial_guard = load_guard_state(state_path)
+    sync_mode(mut initial_guard, cfg.mode)
     let ctx = new_ipc_context(cfg, state_path, initial_guard)
     std.sys.Stdio.write_out("openhop-blood ipc listening on 127.0.0.1:${port} mode=${mode_name(cfg.mode)}\n") catch {
         std.sys.IoError => return
