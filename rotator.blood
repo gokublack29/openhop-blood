@@ -36,7 +36,12 @@ priv fn probe_warp_ip() -> str needs { std.sys.Process } {
     let cmd = std.sys.command("curl.exe")
     cmd.args.push("-sS")
     cmd.args.push("--max-time")
-    cmd.args.push("6")
+    cmd.args.push("5")
+    cmd.args.push("--retry")
+    cmd.args.push("5")
+    cmd.args.push("--retry-delay")
+    cmd.args.push("1")
+    cmd.args.push("--retry-all-errors")
     cmd.args.push("--socks5-hostname")
     cmd.args.push("127.0.0.1:40000")
     cmd.args.push("https://api64.ipify.org")
@@ -97,7 +102,7 @@ pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process 
         }
     }
     let new_ip = probe_warp_ip()
-    if !ip_changed(old_ip, new_ip) {
+    if !new_ip.is_empty() && !ip_changed(old_ip, new_ip) {
         let _ = run_warp_cmd("registration delete")
         let _ = run_warp_cmd("registration new")
         let _ = run_warp_cmd("connect")
@@ -108,6 +113,14 @@ pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process 
             ok: changed,
             mode: "warp",
             detail: detail,
+            custom_index: custom_index,
+        }
+    }
+    if new_ip.is_empty() {
+        return RotationResult {
+            ok: false,
+            mode: "warp",
+            detail: "warp probe failed after connect (${old_ip} -> empty)",
             custom_index: custom_index,
         }
     }
