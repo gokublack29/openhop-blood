@@ -9,3 +9,6 @@ Run `blood check`, `blood lint`, and `blood test` after edits (they auto-sync di
 | Validate HTTP proxy `CONNECT` replies on status line only | `is_http_2xx_status` + unit test rejecting `407`/`502` with `200` header |
 | Avoid catch-all `catch { _ => ... }` and wide adjacent `str` params | `blood lint` (`silent_catch`, `empty_catch_swallow`, `swappable_str_params`) |
 | Keep OpenCode fail-closed behavior testable live | `serve --mode custom --custom-proxy 127.0.0.1:49999` E2E test asserts `503` |
+| Reuse `parse_serve_args` across `serve`, `ipc`, and `rotate` | Single parser owner in `main.blood` + unit test |
+| Guard auto-rotation with wall-clock cooldown and backoff | `oh_unix_seconds` + `should_auto_rotate` + `ipc.blood` unit test |
+| Keep CSRF protection on all IPC mutations including `/chat/renew` | `Origin` -> `403`, non-JSON `POST` -> `415` in `ipc.blood` + unit test |

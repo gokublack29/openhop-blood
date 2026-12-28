@@ -24,6 +24,19 @@ static uint64_t oh_now_ms(void) {
     return (uint64_t)GetTickCount64();
 }
 
+uint64_t oh_unix_seconds(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    const uint64_t EPOCH_DIFF = 116444736000000000ULL;
+    if (uli.QuadPart < EPOCH_DIFF) {
+        return 0;
+    }
+    return (uli.QuadPart - EPOCH_DIFF) / 10000000ULL;
+}
+
 int32_t oh_net_init(void) {
     if (InterlockedCompareExchange(&oh_net_state, 0, 0) == 2) {
         return 0;
@@ -162,6 +175,11 @@ static uint64_t oh_now_ms(void) {
         return 0;
     }
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+uint64_t oh_unix_seconds(void) {
+    time_t t = time(NULL);
+    return t < 0 ? 0 : (uint64_t)t;
 }
 
 int32_t oh_net_init(void) {

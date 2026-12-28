@@ -1,0 +1,190 @@
+namespace openhop_blood
+
+@derive(std.Eq, std.Json)
+pub struct RotationResult {
+    pub ok: bool,
+    pub mode: str,
+    pub detail: str,
+    pub custom_index: u64,
+}
+
+pub fn should_auto_rotate(now_s: u64, last_rotate_s: u64, cooldown_s: u64, backoff_until: u64) -> bool {
+    if backoff_until > 0 && now_s < backoff_until {
+        return false
+    }
+    if last_rotate_s > 0 && (now_s < last_rotate_s || now_s - last_rotate_s < cooldown_s) {
+        return false
+    }
+    true
+}
+
+priv fn run_warp_cmd(sub: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("warp-cli")
+    for p in sub.split(" ") {
+        cmd.args.push(p.clone())
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError => return false
+        std.sys.Nonzero => return false
+    }
+    true
+}
+
+pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process } {
+    let keys_ok = run_warp_cmd("tunnel rotate-keys")
+    let reset_ok = run_warp_cmd("tunnel endpoint reset")
+    if !run_warp_cmd("disconnect") {
+        return RotationResult {
+            ok: false,
+            mode: "warp",
+            detail: "warp-cli disconnect failed (is warp-cli installed?)",
+            custom_index: custom_index,
+        }
+    }
+    if !run_warp_cmd("connect") {
+        return RotationResult {
+            ok: false,
+            mode: "warp",
+            detail: "warp-cli connect failed",
+            custom_index: custom_index,
+        }
+    }
+    let detail = if keys_ok && reset_ok {
+        "warp keys rotated and reconnected"
+    } else if keys_ok {
+        "warp keys rotated and reconnected (endpoint reset failed)"
+    } else if reset_ok {
+        "warp endpoint reset and reconnected (rotate-keys failed)"
+    } else {
+        "warp reconnected (rotate-keys and endpoint reset failed)"
+    }
+    RotationResult {
+        ok: true,
+        mode: "warp",
+        detail: detail,
+        custom_index: custom_index,
+    }
+}
+
+priv fn tor_send_expect_250(sock: Socket, line: str) -> bool needs { NetShim } {
+    net_send_str(sock, line) catch {
+        NetError.InitFailed => return false
+        NetError.BindFailed => return false
+        NetError.AcceptFailed => return false
+        NetError.ConnectFailed => return false
+        NetError.SendFailed => return false
+        NetError.RecvFailed => return false
+        NetError.Timeout => return false
+    }
+    let out = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    loop (got: u64 = 0) {
+        if got >= 4 {
+            break
+        }
+        let n = net_recv_once(sock, mut buf, 2000) catch {
+            NetError.InitFailed => return false
+            NetError.BindFailed => return false
+            NetError.AcceptFailed => return false
+            NetError.ConnectFailed => return false
+            NetError.SendFailed => return false
+            NetError.RecvFailed => return false
+            NetError.Timeout => return false
+        }
+        if n == 0 {
+            return false
+        }
+        out.push_bytes(buf[0..n])
+        continue(got + n)
+    }
+    let v = out.view_of()
+    let code_ok = v[0] == 50u8 && v[1] == 53u8 && v[2] == 48u8
+    let delim_ok = v[3] == 32u8 || v[3] == 45u8 || v[3] == 13u8 || v[3] == 10u8
+    code_ok && delim_ok
+}
+
+pub fn rotate_tor_port(control_port: u64, custom_index: u64) -> RotationResult needs { NetShim } {
+    let sock = net_connect("127.0.0.1", control_port, 2000) catch {
+        NetError.InitFailed => return RotationResult { ok: false, mode: "tor", detail: "tor control port unavailable", custom_index: custom_index }
+        NetError.BindFailed => return RotationResult { ok: false, mode: "tor", detail: "tor control port unavailable", custom_index: custom_index }
+        NetError.AcceptFailed => return RotationResult { ok: false, mode: "tor", detail: "tor control port unavailable", custom_index: custom_index }
+        NetError.ConnectFailed => return RotationResult { ok: false, mode: "tor", detail: "tor control port unavailable", custom_index: custom_index }
+        NetError.SendFailed => return RotationResult { ok: false, mode: "tor", detail: "tor control port unavailable", custom_index: custom_index }
+        NetError.RecvFailed => return RotationResult { ok: false, mode: "tor", detail: "tor control port unavailable", custom_index: custom_index }
+        NetError.Timeout => return RotationResult { ok: false, mode: "tor", detail: "tor control port timeout", custom_index: custom_index }
+    }
+    defer net_close(sock)
+    if !tor_send_expect_250(sock, "AUTHENTICATE \"\"\r\n") {
+        return RotationResult { ok: false, mode: "tor", detail: "tor control auth failed", custom_index: custom_index }
+    }
+    if !tor_send_expect_250(sock, "SIGNAL NEWNYM\r\n") {
+        return RotationResult { ok: false, mode: "tor", detail: "tor NEWNYM rejected", custom_index: custom_index }
+    }
+    RotationResult { ok: true, mode: "tor", detail: "tor NEWNYM sent on ${control_port}", custom_index: custom_index }
+}
+
+pub fn rotate_tor(control_port: u64, custom_index: u64) -> RotationResult needs { NetShim } {
+    let first = rotate_tor_port(control_port, custom_index)
+    if first.ok {
+        return first
+    }
+    if control_port == 9051 {
+        let second = rotate_tor_port(9151, custom_index)
+        if second.ok {
+            return second
+        }
+    }
+    first
+}
+
+pub fn rotate_custom(custom_proxy: str, current_index: u64) -> RotationResult {
+    let entries = parse_proxy_entries(custom_proxy)
+    let count = entries.len()
+    if count <= 1 {
+        return RotationResult {
+            ok: false,
+            mode: "custom",
+            detail: "custom pool has only one proxy",
+            custom_index: 0,
+        }
+    }
+    let next_idx = (current_index + 1) % count
+    let target = entries[next_idx]
+    RotationResult {
+        ok: true,
+        mode: "custom",
+        detail: "switched to proxy #${next_idx} (${target.host}:${target.port})",
+        custom_index: next_idx,
+    }
+}
+
+pub fn rotate_egress(cfg: EgressConfig, custom_index: u64) -> RotationResult needs { NetShim, std.sys.Process } {
+    match cfg.mode {
+        .Warp => rotate_warp(custom_index)
+        .Tor => rotate_tor(9051, custom_index)
+        .Custom => rotate_custom(cfg.custom_proxy, custom_index)
+        .Vpn => RotationResult {
+            ok: false,
+            mode: "vpn",
+            detail: "vpn rotation requires manual reconnect",
+            custom_index: custom_index,
+        }
+    }
+}
+
+test "should_auto_rotate enforces cooldown and backoff" {
+    assert should_auto_rotate(100, 0, 15, 0)
+    assert !should_auto_rotate(105, 100, 15, 0)
+    assert should_auto_rotate(115, 100, 15, 0)
+    assert !should_auto_rotate(200, 100, 15, 250)
+    assert should_auto_rotate(250, 100, 15, 250)
+}
+
+test "rotate_custom cycles pool and rejects single entry" {
+    let r1 = rotate_custom("127.0.0.1:10801,127.0.0.1:10802", 0)
+    assert r1.ok && r1.custom_index == 1
+    let r2 = rotate_custom("127.0.0.1:10801,127.0.0.1:10802", 1)
+    assert r2.ok && r2.custom_index == 0
+    let single = rotate_custom("127.0.0.1:10801", 0)
+    assert !single.ok && single.custom_index == 0
+}

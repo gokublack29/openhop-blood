@@ -2,7 +2,8 @@ namespace openhop_blood
 
 @derive(std.Eq, std.Json)
 pub struct WaitReq {
-    pub sid: str,
+    pub sid: str = "",
+    pub session: str = "",
     pub attempt: u64 = 0,
     pub now_s: u64 = 0,
     pub can_help: bool = true,
@@ -11,6 +12,10 @@ pub struct WaitReq {
 @derive(std.Eq, std.Json)
 pub struct WaitResp {
     pub action: str,
+    pub r#do: str,
+    pub rotated: bool,
+    pub backoff_until: u64,
+    pub custom_index: u64,
 }
 
 @derive(std.Eq, std.Json)
@@ -26,7 +31,8 @@ pub struct GoResp {
 
 @derive(std.Eq, std.Json)
 pub struct StopReq {
-    pub sid: str,
+    pub sid: str = "",
+    pub session: str = "",
     pub now_s: u64 = 0,
     pub ended: bool = true,
 }
@@ -34,6 +40,41 @@ pub struct StopReq {
 @derive(Copy, std.Eq, std.Json)
 pub struct OkResp {
     pub ok: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub struct StateResp {
+    pub holds: Map<str, HoldEntry>,
+    pub go_at: Map<str, u64>,
+    pub stopped: Map<str, u64>,
+    pub mode: str,
+    pub failed_hops: u64,
+    pub backoff_until: u64,
+    pub custom_index: u64,
+    pub last_rotate_s: u64,
+    pub last_rotate_ok: bool,
+    pub last_rotate_detail: str,
+}
+
+@derive(std.Eq)
+pub struct IpcContext {
+    pub bridge: BridgeState,
+    pub guard: GuardState,
+    pub cfg: EgressConfig,
+    pub state_path: str,
+}
+
+pub fn new_ipc_context(cfg: EgressConfig, state_path: str, guard: GuardState) -> IpcContext {
+    IpcContext {
+        bridge: new_bridge(),
+        guard: guard.clone(),
+        cfg: cfg.clone(),
+        state_path: state_path.clone(),
+    }
+}
+
+priv fn pick_session_id(sid: str, session: str) -> str {
+    if !sid.is_empty() { sid.clone() } else { session.clone() }
 }
 
 priv fn http_json_response(code: u64, reason: str, body: str) -> str {
@@ -53,7 +94,37 @@ priv fn split_head_body(raw: str) -> (str, str) {
     (raw.clone(), "")
 }
 
-pub fn handle_ipc_request(raw: str, mut br: BridgeState) -> str {
+priv fn perform_rotation(mut ctx: IpcContext, now_s: u64, reset_backoff: bool) -> RotationResult needs { NetShim, std.sys.Process, std.sys.Fs } {
+    sync_mode(mut ctx.guard, ctx.cfg.mode)
+    let res = rotate_egress(ctx.cfg, ctx.guard.custom_index)
+    ctx.guard.custom_index = res.custom_index
+    ctx.guard.last_rotate_s = now_s
+    ctx.guard.last_rotate_ok = res.ok
+    ctx.guard.last_rotate_detail = res.detail.clone()
+    ctx.guard.dirty = true
+    if res.ok {
+        if reset_backoff {
+            ctx.guard.failed_hops = 0
+            ctx.guard.backoff_until = 0
+        }
+        ctx.guard.last_ok_hop = now_s
+    }
+    save_guard_if_dirty(ctx.state_path, mut ctx.guard) catch {
+        std.sys.IoError => return RotationResult {
+            ok: false,
+            mode: res.mode,
+            detail: "state save failed",
+            custom_index: res.custom_index,
+        }
+    }
+    if res.ok {
+        let held = held_session_ids(ctx.bridge)
+        let _ = let_go(mut ctx.bridge, held, now_s)
+    }
+    res
+}
+
+pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str needs { NetShim, std.sys.Process, std.sys.Fs } {
     let (head, body) = split_head_body(raw)
     let lines = head.lines()
     if lines.is_empty() {
@@ -66,16 +137,25 @@ pub fn handle_ipc_request(raw: str, mut br: BridgeState) -> str {
     let method = parts[0]
     let path = parts[1]
     let has_origin = false
+    let saw_ct = false
     let is_json = false
     for i in 1..lines.len() {
-        let low = ascii_lower(lines[i].trim())
-        if low.starts_with("origin:") {
-            has_origin = true
-        }
-        if low.starts_with("content-type:") {
-            let val = low[13..low.len()].trim()
-            if val == "application/json" || val.starts_with("application/json;") {
-                is_json = true
+        let line = lines[i].trim()
+        if line.contains(":") {
+            let colon = line.find(":") catch { std.NotFound => continue }
+            let hname = ascii_lower(line[0..colon].trim())
+            let hval = ascii_lower(line[(colon + 1)..line.len()].trim())
+            if hname == "origin" {
+                has_origin = true
+            }
+            if hname == "content-type" {
+                if saw_ct {
+                    return http_json_response(400, "Bad Request", "{\"error\":\"duplicate content-type\"}")
+                }
+                saw_ct = true
+                if hval == "application/json" || hval.starts_with("application/json;") {
+                    is_json = true
+                }
             }
         }
     }
@@ -89,27 +169,69 @@ pub fn handle_ipc_request(raw: str, mut br: BridgeState) -> str {
         return http_json_response(200, "OK", std.json.encode(OkResp { ok: true }))
     }
     if method == "GET" && path == "/chat/state" {
-        return http_json_response(200, "OK", std.json.encode(br))
+        let snap = StateResp {
+            holds: ctx.bridge.holds.clone(),
+            go_at: ctx.bridge.go_at.clone(),
+            stopped: ctx.bridge.stopped.clone(),
+            mode: mode_name(ctx.cfg.mode),
+            failed_hops: ctx.guard.failed_hops,
+            backoff_until: ctx.guard.backoff_until,
+            custom_index: ctx.guard.custom_index,
+            last_rotate_s: ctx.guard.last_rotate_s,
+            last_rotate_ok: ctx.guard.last_rotate_ok,
+            last_rotate_detail: ctx.guard.last_rotate_detail.clone(),
+        }
+        return http_json_response(200, "OK", std.json.encode(snap))
     }
     if method == "POST" && path == "/chat/wait" {
         let req = std.json.decode<WaitReq>(body) catch {
             std.json.Bad => return http_json_response(400, "Bad Request", "{\"error\":\"bad json\"}")
         }
-        let act = poll(mut br, req.sid, req.attempt, req.now_s, req.can_help)
-        return http_json_response(200, "OK", std.json.encode(WaitResp { action: action_name(act) }))
+        let sid = pick_session_id(req.sid, req.session)
+        let act = poll(mut ctx.bridge, sid, req.attempt, now_s, req.can_help)
+        let rotated = false
+        let final_act = act
+        if act == .Wait && should_auto_rotate(now_s, ctx.guard.last_rotate_s, ROTATE_COOLDOWN_SECONDS, ctx.guard.backoff_until) {
+            let in_backoff = note_wall(mut ctx.guard, ctx.cfg.mode, now_s)
+            if !in_backoff {
+                let res = perform_rotation(mut ctx, now_s, false)
+                rotated = res.ok
+                if res.ok {
+                    final_act = poll(mut ctx.bridge, sid, req.attempt, now_s, req.can_help)
+                }
+            } else {
+                save_guard_if_dirty(ctx.state_path, mut ctx.guard) catch {
+                    std.sys.IoError => return http_json_response(500, "Internal Error", "{\"error\":\"state save failed\"}")
+                }
+            }
+        }
+        let name = action_name(final_act)
+        let resp = WaitResp {
+            action: name.clone(),
+            r#do: name,
+            rotated: rotated,
+            backoff_until: ctx.guard.backoff_until,
+            custom_index: ctx.guard.custom_index,
+        }
+        return http_json_response(200, "OK", std.json.encode(resp))
+    }
+    if method == "POST" && path == "/chat/renew" {
+        let res = perform_rotation(mut ctx, now_s, true)
+        return http_json_response(200, "OK", std.json.encode(res))
     }
     if method == "POST" && path == "/chat/go" {
         let req = std.json.decode<GoReq>(body) catch {
             std.json.Bad => return http_json_response(400, "Bad Request", "{\"error\":\"bad json\"}")
         }
-        let released = let_go(mut br, req.sids, req.now_s)
+        let released = let_go(mut ctx.bridge, req.sids, now_s)
         return http_json_response(200, "OK", std.json.encode(GoResp { released: released }))
     }
     if method == "POST" && path == "/chat/stop" {
         let req = std.json.decode<StopReq>(body) catch {
             std.json.Bad => return http_json_response(400, "Bad Request", "{\"error\":\"bad json\"}")
         }
-        stop_hold(mut br, req.sid, req.now_s, req.ended)
+        let sid = pick_session_id(req.sid, req.session)
+        stop_hold(mut ctx.bridge, sid, now_s, req.ended)
         return http_json_response(200, "OK", std.json.encode(OkResp { ok: true }))
     }
     http_json_response(404, "Not Found", "{\"error\":\"not found\"}")
@@ -163,11 +285,12 @@ priv fn recv_ipc_request(sock: Socket, timeout_ms: u64) -> str needs { NetShim }
     "${head}\r\n\r\n${full_body}"
 }
 
-pub fn serve_ipc(port: u64) needs { NetShim, std.sys.Stdio } fails { NetError } {
+pub fn serve_ipc(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { NetError } {
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
-    let br = new_bridge()
-    std.sys.Stdio.write_out("openhop-blood ipc listening on 127.0.0.1:${port}\n") catch {
+    let initial_guard = load_guard_state(state_path)
+    let ctx = new_ipc_context(cfg, state_path, initial_guard)
+    std.sys.Stdio.write_out("openhop-blood ipc listening on 127.0.0.1:${port} mode=${mode_name(cfg.mode)}\n") catch {
         std.sys.IoError => return
     }
     loop (accept_fails: u64 = 0) {
@@ -210,7 +333,8 @@ pub fn serve_ipc(port: u64) needs { NetShim, std.sys.Stdio } fails { NetError } 
             NetError.RecvFailed => { net_close(client); continue(0) }
             NetError.Timeout => { net_close(client); continue(0) }
         }
-        let resp = handle_ipc_request(req, mut br)
+        let now_s = net_unix_seconds()
+        let resp = handle_ipc_request(req, mut ctx, now_s)
         net_send_str(client, resp) catch {
             NetError.InitFailed => { net_close(client); continue(0) }
             NetError.BindFailed => { net_close(client); continue(0) }
@@ -225,22 +349,29 @@ pub fn serve_ipc(port: u64) needs { NetShim, std.sys.Stdio } fails { NetError } 
     }
 }
 
-test "ipc endpoints run wait -> go -> stop lifecycle" {
-    let br = new_bridge()
-    let r0 = handle_ipc_request("GET /health HTTP/1.1\r\n\r\n", mut br)
-    assert r0.starts_with("HTTP/1.1 200 OK") && r0.contains("\"ok\":true")
-    let csrf = handle_ipc_request("POST /chat/stop HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"now_s\":103,\"ended\":true}", mut br)
-    assert csrf.starts_with("HTTP/1.1 403 Forbidden")
-    let bad_ct = handle_ipc_request("POST /chat/stop HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n{\"sid\":\"ses_ipc12345\",\"now_s\":103,\"ended\":true}", mut br)
-    assert bad_ct.starts_with("HTTP/1.1 415 Unsupported Media Type")
-    let r1 = handle_ipc_request("POST /chat/wait HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"attempt\":1,\"now_s\":100,\"can_help\":true}", mut br)
-    assert r1.contains("\"action\":\"wait\"")
-    let r2 = handle_ipc_request("POST /chat/go HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sids\":[\"ses_ipc12345\"],\"now_s\":101}", mut br)
-    assert r2.contains("ses_ipc12345")
-    let r3 = handle_ipc_request("POST /chat/wait HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"attempt\":1,\"now_s\":102,\"can_help\":true}", mut br)
-    assert r3.contains("\"action\":\"go\"")
-    let r4 = handle_ipc_request("POST /chat/stop HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"sid\":\"ses_ipc12345\",\"now_s\":103,\"ended\":true}", mut br)
-    assert r4.starts_with("HTTP/1.1 200 OK")
-    let r5 = handle_ipc_request("GET /nope HTTP/1.1\r\n\r\n", mut br)
-    assert r5.starts_with("HTTP/1.1 404 Not Found")
+test "ipc endpoints rotate custom pool, respect cooldown, and enforce csrf" {
+    provide { std.sys.MemFs, NetShim, std.sys.SystemProcess } {
+        let cfg = EgressConfig {
+            mode: .Custom,
+            warp_scope: .Isolated,
+            custom_proxy: "127.0.0.1:49991,127.0.0.1:49992",
+            custom_type: "socks5",
+            vpn_id: .None,
+        }
+        let ctx = new_ipc_context(cfg, "", new_guard_state())
+        let r0 = handle_ipc_request("GET /health HTTP/1.1\r\n\r\n", mut ctx, 100)
+        assert r0.starts_with("HTTP/1.1 200 OK") && r0.contains("\"ok\":true")
+        let csrf = handle_ipc_request("POST /chat/renew HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n\r\n{}", mut ctx, 100)
+        assert csrf.starts_with("HTTP/1.1 403 Forbidden")
+        let bad_ct = handle_ipc_request("POST /chat/stop HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n{\"session\":\"ses_ipc12345\"}", mut ctx, 100)
+        assert bad_ct.starts_with("HTTP/1.1 415 Unsupported Media Type")
+        let w1 = handle_ipc_request("POST /chat/wait HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"session\":\"ses_ipc12345\",\"attempt\":1,\"now_s\":100,\"can_help\":true}", mut ctx, 100)
+        assert w1.contains("\"do\":\"go\"") && w1.contains("\"rotated\":true") && w1.contains("\"custom_index\":1")
+        let w2 = handle_ipc_request("POST /chat/wait HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"session\":\"ses_ipc99999\",\"attempt\":1,\"now_s\":105,\"can_help\":true}", mut ctx, 105)
+        assert w2.contains("\"do\":\"wait\"") && w2.contains("\"rotated\":false")
+        let rn = handle_ipc_request("POST /chat/renew HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{}", mut ctx, 106)
+        assert rn.contains("\"ok\":true") && rn.contains("\"custom_index\":0")
+        let r5 = handle_ipc_request("GET /nope HTTP/1.1\r\n\r\n", mut ctx, 107)
+        assert r5.starts_with("HTTP/1.1 404 Not Found")
+    }
 }

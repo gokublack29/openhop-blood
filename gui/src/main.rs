@@ -2,7 +2,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -111,7 +111,9 @@ struct State {
     custom_proxy: String,
     custom_type: ProxyKind,
     running: bool,
+    rotating: bool,
     status: PortStatus,
+    rotation_note: String,
     copied: bool,
     logs: VecDeque<String>,
     children: Arc<Mutex<Children>>,
@@ -127,7 +129,9 @@ impl Default for State {
             custom_proxy: "127.0.0.1:10808".to_string(),
             custom_type: ProxyKind::Socks5,
             running: false,
+            rotating: false,
             status: PortStatus::default(),
+            rotation_note: "No rotation yet".to_string(),
             copied: false,
             logs,
             children: Arc::new(Mutex::new(Children {
@@ -166,15 +170,90 @@ fn find_core_binary() -> PathBuf {
                     return candidate;
                 }
             }
-            if let Some(grand) = dir.parent().and_then(|p| p.parent()) {
-                let candidate = grand.join(name);
-                if candidate.exists() {
-                    return candidate;
-                }
-            }
         }
     }
     PathBuf::from(name)
+}
+
+fn ipc_http_request(method: &str, path: &str, body: &str) -> Result<String, String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], IPC_PORT));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+        .map_err(|e| format!("IPC unreachable: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = if method == "POST" {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("IPC write failed: {e}"))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("IPC read failed: {e}"))?;
+    if let Some((head, body_part)) = resp.split_once("\r\n\r\n") {
+        let status_line = head.lines().next().unwrap_or("");
+        let code_ok = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .is_some_and(|c| (200..300).contains(&c));
+        if !code_ok {
+            return Err(format!("{status_line}: {}", body_part.trim()));
+        }
+        Ok(body_part.trim().to_string())
+    } else {
+        Err(format!("Invalid IPC response: {}", resp.trim()))
+    }
+}
+
+fn json_string_field(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = body.find(&needle)? + needle.len();
+    let tail = &body[start..];
+    let end = tail.find('"')?;
+    Some(tail[..end].to_string())
+}
+
+fn rotate_ip_now(s: &mut State) {
+    if s.rotating {
+        return;
+    }
+    if !s.status.ipc {
+        s.push_log("Start services before rotating IP.");
+        return;
+    }
+    s.rotating = true;
+    s.rotation_note = "Rotating...".to_string();
+    s.push_log(format!("Rotating {} egress...", s.mode.as_str()));
+    let Some(handle) = s.handle.clone() else {
+        s.rotating = false;
+        return;
+    };
+    std::thread::spawn(move || {
+        let result = ipc_http_request("POST", "/chat/renew", "{}");
+        handle.update(move |st, _| {
+            st.rotating = false;
+            match result {
+                Ok(body) => {
+                    let detail = json_string_field(&body, "detail")
+                        .unwrap_or_else(|| body.clone());
+                    st.rotation_note = detail.clone();
+                    st.push_log(format!("[rotate] {detail}"));
+                }
+                Err(err) => {
+                    st.rotation_note = err.clone();
+                    st.push_log(format!("[rotate!] {err}"));
+                }
+            }
+            st.status = probe_all();
+        });
+    });
 }
 
 fn probe_port(port: u16) -> bool {
@@ -232,19 +311,26 @@ fn start_services(s: &mut State) {
         s.push_log(format!("Missing binary: {}", bin.display()));
         return;
     }
-    let mut proxy_args = vec![
-        "serve".to_string(),
-        PROXY_PORT.to_string(),
+    let state_file = bin
+        .parent()
+        .map(|d| d.join("openhop-state.json"))
+        .unwrap_or_else(|| PathBuf::from("openhop-state.json"));
+    let mut shared_flags = vec![
         "--mode".to_string(),
         s.mode.as_str().to_string(),
+        "--state".to_string(),
+        state_file.display().to_string(),
     ];
     if s.mode == Mode::Custom {
-        proxy_args.push("--custom-proxy".to_string());
-        proxy_args.push(s.custom_proxy.clone());
-        proxy_args.push("--custom-type".to_string());
-        proxy_args.push(s.custom_type.as_str().to_string());
+        shared_flags.push("--custom-proxy".to_string());
+        shared_flags.push(s.custom_proxy.clone());
+        shared_flags.push("--custom-type".to_string());
+        shared_flags.push(s.custom_type.as_str().to_string());
     }
-    let ipc_args = vec!["ipc".to_string(), IPC_PORT.to_string()];
+    let mut proxy_args = vec!["serve".to_string(), PROXY_PORT.to_string()];
+    proxy_args.extend(shared_flags.iter().cloned());
+    let mut ipc_args = vec!["ipc".to_string(), IPC_PORT.to_string()];
+    ipc_args.extend(shared_flags);
 
     let mut proxy_child = match spawn_hidden(&bin, &proxy_args) {
         Ok(c) => c,
@@ -325,8 +411,19 @@ fn copy_proxy_url(s: &mut State) {
 fn start_status_poller(handle: AppHandle<State>) {
     std::thread::spawn(move || loop {
         let status = probe_all();
+        let detail = if status.ipc {
+            ipc_http_request("GET", "/chat/state", "")
+                .ok()
+                .and_then(|body| json_string_field(&body, "last_rotate_detail"))
+                .filter(|d| !d.is_empty())
+        } else {
+            None
+        };
         handle.update(move |s, _| {
             s.status = status;
+            if let Some(d) = detail {
+                s.rotation_note = d;
+            }
         });
         std::thread::sleep(Duration::from_secs(2));
     });
@@ -566,6 +663,24 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .color(Color::WHITE),
         );
 
+    let rotate_btn = el()
+        .key("rotate-ip")
+        .role("button")
+        .label("Rotate IP")
+        .focusable(true)
+        .px(14.0).py(10.0)
+        .radius(8.0)
+        .center()
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .motion(motion::SNAPPY)
+        .on_press(rotate_ip_now)
+        .child(
+            text(if s.rotating { "Rotating..." } else { "Rotate IP" })
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
     let copy_btn = el()
         .key("copy-url")
         .role("button")
@@ -606,6 +721,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .gap(8.0)
         .child(start_btn)
+        .child(rotate_btn)
         .child(copy_btn)
         .child(refresh_btn);
 
@@ -617,7 +733,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .radius(10.0)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(text("Activity").font(type_::SECTION).color(t.text_secondary));
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(text("Activity").font(type_::SECTION).color(t.text_secondary))
+                .child(text(&s.rotation_note).font(type_::MONO_CAPTION).color(t.text_secondary)),
+        );
     for line in &s.logs {
         log_col = log_col.child(text(line).font(type_::MONO_CAPTION).color(t.text));
     }
@@ -706,6 +829,7 @@ mod tests {
         let mut rt = Runtime::new(State::default(), view, (560.0, 500.0), env);
         rt.frame(0.0);
         assert!(rt.find("toggle-run").is_some());
+        assert!(rt.find("rotate-ip").is_some());
         assert!(rt.find("copy-url").is_some());
         assert!(rt.find("refresh").is_some());
         let (rx, ry) = rt.find("refresh").unwrap();

@@ -1,7 +1,7 @@
 namespace openhop_blood
 
 pub const RELAY_POLL_MS: u64 = 5000
-pub const RELAY_IDLE_TICKS_MAX: u64 = 60
+pub const RELAY_IDLE_TICKS_MAX: u64 = 24
 pub const NO_REAL_IP_MSG: str = "openhop: protected route unavailable; refusing direct connection for OpenCode"
 
 @derive(Copy, std.Eq)
@@ -129,7 +129,7 @@ pub fn http_open_tunnel(
     sock
 }
 
-pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { NetShim } fails { RouteError } {
+pub fn open_upstream_with_index(cfg: EgressConfig, host: str, port: u64, start_index: u64) -> Socket needs { NetShim } fails { RouteError } {
     if is_loopback_host(host) {
         if port == EXTRAS_PORT {
             fail .UpstreamDown
@@ -193,9 +193,11 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
         }
         .Custom => {
             let entries = parse_proxy_entries(cfg.custom_proxy)
-            let tries = if entries.len() < MAX_CUSTOM_TRIES { entries.len() } else { MAX_CUSTOM_TRIES }
+            let count = entries.len()
+            let tries = if count < MAX_CUSTOM_TRIES { count } else { MAX_CUSTOM_TRIES }
             for i in 0..tries {
-                let e = entries[i]
+                let idx = (start_index + i) % count
+                let e = entries[idx]
                 let scheme = effective_proxy_scheme(e, cfg)
                 let s = match scheme {
                     .Http => http_open_tunnel(e.host, e.port, host, port, e.user, e.password, CUSTOM_HTTP_TIMEOUT_MS) catch {
@@ -237,19 +239,11 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
     }
 }
 
-priv fn send_quiet(sock: Socket, msg: str) needs { NetShim } {
-    net_send_str(sock, msg) catch {
-        NetError.InitFailed => return
-        NetError.BindFailed => return
-        NetError.AcceptFailed => return
-        NetError.ConnectFailed => return
-        NetError.SendFailed => return
-        NetError.RecvFailed => return
-        NetError.Timeout => return
-    }
+pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { NetShim } fails { RouteError } {
+    open_upstream_with_index(cfg, host, port, 0)?
 }
 
-pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { NetShim } {
+pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Fs } {
     defer net_close(client)
     let raw = net_recv_head(client, 65536, 5000) catch {
         NetError.InitFailed => return
@@ -262,33 +256,93 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { NetShim } 
     }
     let req = parse_http_head(raw) catch {
         RequestError.Empty => {
-            send_quiet(client, build_error_response(400, "Bad Request"))
+            net_send_str(client, build_error_response(400, "Bad Request")) catch {
+                NetError.InitFailed => return
+                NetError.BindFailed => return
+                NetError.AcceptFailed => return
+                NetError.ConnectFailed => return
+                NetError.SendFailed => return
+                NetError.RecvFailed => return
+                NetError.Timeout => return
+            }
             return
         }
         RequestError.MalformedRequestLine => {
-            send_quiet(client, build_error_response(400, "Bad Request"))
+            net_send_str(client, build_error_response(400, "Bad Request")) catch {
+                NetError.InitFailed => return
+                NetError.BindFailed => return
+                NetError.AcceptFailed => return
+                NetError.ConnectFailed => return
+                NetError.SendFailed => return
+                NetError.RecvFailed => return
+                NetError.Timeout => return
+            }
             return
         }
         RequestError.BadPort => {
-            send_quiet(client, build_error_response(400, "Bad Request"))
+            net_send_str(client, build_error_response(400, "Bad Request")) catch {
+                NetError.InitFailed => return
+                NetError.BindFailed => return
+                NetError.AcceptFailed => return
+                NetError.ConnectFailed => return
+                NetError.SendFailed => return
+                NetError.RecvFailed => return
+                NetError.Timeout => return
+            }
             return
         }
         RequestError.BadContentLength => {
-            send_quiet(client, build_error_response(400, "Bad Request"))
+            net_send_str(client, build_error_response(400, "Bad Request")) catch {
+                NetError.InitFailed => return
+                NetError.BindFailed => return
+                NetError.AcceptFailed => return
+                NetError.ConnectFailed => return
+                NetError.SendFailed => return
+                NetError.RecvFailed => return
+                NetError.Timeout => return
+            }
             return
         }
         RequestError.MissingHost => {
-            send_quiet(client, build_error_response(400, "Bad Request"))
+            net_send_str(client, build_error_response(400, "Bad Request")) catch {
+                NetError.InitFailed => return
+                NetError.BindFailed => return
+                NetError.AcceptFailed => return
+                NetError.ConnectFailed => return
+                NetError.SendFailed => return
+                NetError.RecvFailed => return
+                NetError.Timeout => return
+            }
             return
         }
     }
-    let upstream = open_upstream(cfg, req.host, req.port) catch {
+    let start_index: u64 = match cfg.mode {
+        .Custom => load_guard_state(state_path).custom_index
+        _ => 0
+    }
+    let upstream = open_upstream_with_index(cfg, req.host, req.port, start_index) catch {
         RouteError.NoRealIp => {
-            send_quiet(client, build_error_response(503, NO_REAL_IP_MSG))
+            net_send_str(client, build_error_response(503, NO_REAL_IP_MSG)) catch {
+                NetError.InitFailed => return
+                NetError.BindFailed => return
+                NetError.AcceptFailed => return
+                NetError.ConnectFailed => return
+                NetError.SendFailed => return
+                NetError.RecvFailed => return
+                NetError.Timeout => return
+            }
             return
         }
         RouteError.UpstreamDown => {
-            send_quiet(client, build_error_response(503, "Upstream unavailable"))
+            net_send_str(client, build_error_response(503, "Upstream unavailable")) catch {
+                NetError.InitFailed => return
+                NetError.BindFailed => return
+                NetError.AcceptFailed => return
+                NetError.ConnectFailed => return
+                NetError.SendFailed => return
+                NetError.RecvFailed => return
+                NetError.Timeout => return
+            }
             return
         }
     }
@@ -318,7 +372,7 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig) needs { NetShim } 
     net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
 }
 
-pub fn serve_proxy(port: u64, cfg: EgressConfig) needs { NetShim, std.sys.Stdio } fails { NetError } {
+pub fn serve_proxy(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Stdio, std.sys.Fs } fails { NetError } {
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
     std.sys.Stdio.write_out("openhop-blood listening on 127.0.0.1:${port} mode=${mode_name(cfg.mode)}\n") catch {
@@ -355,7 +409,7 @@ pub fn serve_proxy(port: u64, cfg: EgressConfig) needs { NetShim, std.sys.Stdio 
                 continue(served, accept_fails + 1)
             }
         }
-        handle_proxy_client(client, cfg)
+        handle_proxy_client(client, cfg, state_path)
         continue(served + 1, 0)
     }
 }

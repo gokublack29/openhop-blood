@@ -28,6 +28,7 @@ extern service NetShim {
     fn poll_pair(a_handle: u64, b_handle: u64, timeout_ms: u32, watch_mask: i32) -> i32 = "oh_poll_pair"
     fn shutdown_wr(handle: u64) -> i32 = "oh_shutdown_wr"
     fn close(handle: u64) = "oh_close"
+    fn unix_seconds() -> u64 = "oh_unix_seconds"
 }
 
 pub fn net_listen_loopback(port: u64) -> Socket needs { NetShim } fails { NetError } {
@@ -120,6 +121,10 @@ pub fn net_shutdown_wr(sock: Socket) needs { NetShim } {
 
 pub fn net_close(sock: Socket) needs { NetShim } {
     NetShim.close(sock.raw)
+}
+
+pub fn net_unix_seconds() -> u64 needs { NetShim } {
+    NetShim.unix_seconds()
 }
 
 pub fn net_relay(client: Socket, upstream: Socket, idle_ticks_max: u64, poll_ms: u64) needs { NetShim } {

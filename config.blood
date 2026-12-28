@@ -3,7 +3,8 @@ namespace openhop_blood
 pub const SERVICE_PROXY_PORT: u64 = 41987
 pub const WARP_PROXY_PORT: u64 = 40000
 pub const EXTRAS_PORT: u64 = 41993
-pub const WIREPROXY_PORT: u64 = 40110
+pub const DEFAULT_STATE_PATH: str = "openhop-state.json"
+pub const ROTATE_COOLDOWN_SECONDS: u64 = 15
 pub const MAX_PROXIES: u64 = 5000
 pub const MAX_CUSTOM_TRIES: u64 = 3
 pub const CUSTOM_SOCKS_TIMEOUT_MS: u64 = 2500
@@ -251,24 +252,6 @@ pub fn parse_proxy_item(raw: str) -> Option<ProxyEntry> {
     })
 }
 
-pub fn proxy_label(entry: ProxyEntry) -> str {
-    if entry.host.contains(":") {
-        "[${entry.host}]:${entry.port}"
-    } else {
-        "${entry.host}:${entry.port}"
-    }
-}
-
-pub fn has_valid_proxy(raw: str) -> bool {
-    let lines = raw.replace(",", "\n").replace(";", "\n").replace(" ", "\n").lines()
-    for line in lines {
-        if parse_proxy_item(line).is_some() {
-            return true
-        }
-    }
-    false
-}
-
 pub fn parse_proxy_entries(raw: str) -> Vec<ProxyEntry> {
     let out: Vec<ProxyEntry> = []
     let lines = raw.replace(",", "\n").replace(";", "\n").replace(" ", "\n").lines()
@@ -295,8 +278,7 @@ test "parse_proxy_item supports common formats" {
     assert c.host == "10.0.0.1" && c.port == 3128 && c.user == "bob" && c.password == "pw:with:colon"
     let .Some(d) = parse_proxy_item("[::1]:9050") else { assert false }
     assert d.host == "::1" && d.port == 9050
-    assert proxy_label(d) == "[::1]:9050"
-    assert !has_valid_proxy("not-a-proxy")
+    assert parse_proxy_item("not-a-proxy").is_none()
 }
 
 test "EgressConfig json round trip" {
