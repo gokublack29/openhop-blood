@@ -243,7 +243,7 @@ pub fn open_upstream(cfg: EgressConfig, host: str, port: u64) -> Socket needs { 
     open_upstream_with_index(cfg, host, port, 0)?
 }
 
-pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Fs } {
+pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Fs, std.sys.Stdio } {
     defer net_close(client)
     let raw = net_recv_head(client, 65536, 5000) catch {
         NetError.InitFailed => return
@@ -322,6 +322,9 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) n
     }
     let upstream = open_upstream_with_index(cfg, req.host, req.port, start_index) catch {
         RouteError.NoRealIp => {
+            std.sys.Stdio.write_out("route 503 fail-closed ${req.host}:${req.port}\n") catch {
+                std.sys.IoError => return
+            }
             net_send_str(client, build_error_response(503, NO_REAL_IP_MSG)) catch {
                 NetError.InitFailed => return
                 NetError.BindFailed => return
@@ -334,6 +337,9 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) n
             return
         }
         RouteError.UpstreamDown => {
+            std.sys.Stdio.write_out("route 503 down ${req.host}:${req.port}\n") catch {
+                std.sys.IoError => return
+            }
             net_send_str(client, build_error_response(503, "Upstream unavailable")) catch {
                 NetError.InitFailed => return
                 NetError.BindFailed => return
@@ -344,6 +350,11 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) n
                 NetError.Timeout => return
             }
             return
+        }
+    }
+    if is_opencode_host(req.host) {
+        std.sys.Stdio.write_out("route ok ${req.method} ${req.host}:${req.port} mode=${mode_name(cfg.mode)}\n") catch {
+            std.sys.IoError => return
         }
     }
     defer net_close(upstream)

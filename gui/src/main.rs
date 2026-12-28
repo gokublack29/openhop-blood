@@ -400,6 +400,33 @@ fn stop_services(s: &mut State) {
     s.status = probe_all();
 }
 
+fn launch_opencode_proxied(s: &mut State) {
+    if !s.running {
+        start_services(s);
+    }
+    let proxy_url = format!("http://127.0.0.1:{PROXY_PORT}");
+    let oc_exe = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join(".opencode").join("bin").join("opencode.exe"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("opencode.exe"));
+    let mut cmd = Command::new(&oc_exe);
+    cmd.env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1");
+    match cmd.spawn() {
+        Ok(_) => {
+            s.push_log(format!("Launched OpenCode via {proxy_url}."));
+        }
+        Err(err) => {
+            s.push_log(format!("Failed to launch {}: {err}", oc_exe.display()));
+        }
+    }
+}
+
 fn copy_proxy_url(s: &mut State) {
     let url = format!("http://127.0.0.1:{PROXY_PORT}");
     #[cfg(target_os = "windows")]
@@ -735,11 +762,26 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         })
         .child(text("Refresh").font(type_::LABEL).color(t.text));
 
+    let launch_btn = el()
+        .key("launch-opencode")
+        .role("button")
+        .label("Launch OpenCode")
+        .focusable(true)
+        .px(14.0).py(10.0)
+        .radius(8.0)
+        .center()
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .motion(motion::SNAPPY)
+        .on_press(launch_opencode_proxied)
+        .child(text("OpenCode").font(type_::LABEL).color(t.text));
+
     let actions = row()
         .w_full()
         .gap(8.0)
         .child(start_btn)
         .child(rotate_btn)
+        .child(launch_btn)
         .child(copy_btn)
         .child(refresh_btn);
 
@@ -848,6 +890,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("toggle-run").is_some());
         assert!(rt.find("rotate-ip").is_some());
+        assert!(rt.find("launch-opencode").is_some());
         assert!(rt.find("copy-url").is_some());
         assert!(rt.find("refresh").is_some());
         let (rx, ry) = rt.find("refresh").unwrap();

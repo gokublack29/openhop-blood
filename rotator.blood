@@ -18,6 +18,52 @@ pub fn should_auto_rotate(now_s: u64, last_rotate_s: u64, cooldown_s: u64, backo
     true
 }
 
+pub fn ipv6_prefix_64(ip: str) -> str {
+    let clean = ascii_lower(ip.trim())
+    if !clean.contains(":") {
+        return clean
+    }
+    let parts = clean.split(":")
+    let take = if parts.len() < 4 { parts.len() } else { 4 }
+    let out: Vec<str> = []
+    for i in 0..take {
+        out.push(parts[i].clone())
+    }
+    std.text.join(out, ":")
+}
+
+priv fn probe_warp_ip() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("curl.exe")
+    cmd.args.push("-sS")
+    cmd.args.push("--max-time")
+    cmd.args.push("6")
+    cmd.args.push("--socks5-hostname")
+    cmd.args.push("127.0.0.1:40000")
+    cmd.args.push("https://api64.ipify.org")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError => return ""
+        std.sys.Nonzero => return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(out.stdout)
+    let text = buf.to_str() catch {
+        std.Malformed => return ""
+    }
+    text.trim().clone()
+}
+
+pub fn ip_changed(old_ip: str, new_ip: str) -> bool {
+    if new_ip.is_empty() {
+        return false
+    }
+    if old_ip.is_empty() {
+        return true
+    }
+    let p_old = ipv6_prefix_64(old_ip)
+    let p_new = ipv6_prefix_64(new_ip)
+    p_old != p_new
+}
+
 priv fn run_warp_cmd(sub: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("warp-cli")
     for p in sub.split(" ") {
@@ -31,6 +77,7 @@ priv fn run_warp_cmd(sub: str) -> bool needs { std.sys.Process } {
 }
 
 pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process } {
+    let old_ip = probe_warp_ip()
     let keys_ok = run_warp_cmd("tunnel rotate-keys")
     let reset_ok = run_warp_cmd("tunnel endpoint reset")
     if !run_warp_cmd("disconnect") {
@@ -49,19 +96,26 @@ pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process 
             custom_index: custom_index,
         }
     }
-    let detail = if keys_ok && reset_ok {
-        "warp keys rotated and reconnected"
-    } else if keys_ok {
-        "warp keys rotated and reconnected (endpoint reset failed)"
-    } else if reset_ok {
-        "warp endpoint reset and reconnected (rotate-keys failed)"
-    } else {
-        "warp reconnected (rotate-keys and endpoint reset failed)"
+    let new_ip = probe_warp_ip()
+    if !ip_changed(old_ip, new_ip) {
+        let _ = run_warp_cmd("registration delete")
+        let _ = run_warp_cmd("registration new")
+        let _ = run_warp_cmd("connect")
+        let reg_ip = probe_warp_ip()
+        let changed = ip_changed(old_ip, reg_ip)
+        let detail = "warp reregister ${old_ip} -> ${reg_ip} (changed=${changed})"
+        return RotationResult {
+            ok: changed,
+            mode: "warp",
+            detail: detail,
+            custom_index: custom_index,
+        }
     }
+    let note = if keys_ok && reset_ok { "keys+reset" } else if keys_ok { "keys" } else if reset_ok { "reset" } else { "reconnect" }
     RotationResult {
         ok: true,
         mode: "warp",
-        detail: detail,
+        detail: "warp ${note} ${old_ip} -> ${new_ip}",
         custom_index: custom_index,
     }
 }
@@ -170,6 +224,13 @@ pub fn rotate_egress(cfg: EgressConfig, custom_index: u64) -> RotationResult nee
             custom_index: custom_index,
         }
     }
+}
+
+test "ipv6_prefix_64 and ip_changed detect same /64 block" {
+    assert ipv6_prefix_64("2a09:bac5:3fda:11cd::1c6:a") == "2a09:bac5:3fda:11cd"
+    assert !ip_changed("2a09:bac5:3fda:11cd::1", "2a09:bac5:3fda:11cd::2")
+    assert ip_changed("2a09:bac5:3fda:11cd::1", "2a09:bac5:3fda:9999::1")
+    assert !ip_changed("2a09:bac5:3fda:11cd::1", "")
 }
 
 test "should_auto_rotate enforces cooldown and backoff" {
