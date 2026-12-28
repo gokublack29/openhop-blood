@@ -22,3 +22,13 @@ Add optional read/write sync with `https://openhop.cfd` (matching `openhop-0b972
 - `rotator.blood`: check Turbo hashes alongside local `burned_prefixes` before accepting a rotated exit.
 - `ipc.blood`: expose `turbo_enabled` and `turbo_entries` in `GET /chat/state`.
 - `gui/src/main.rs`: add a Turbo toggle pill.
+
+## Notes from testing
+
+- `kabila` works through `openhop-blood` Custom mode using SSH dynamic forwarding (`ssh -N -D 127.0.0.1:10801 kabila`, egress `18.60.148.135`).
+- Run `openhop-blood.exe serve 41987 --mode custom --custom-type socks5 --custom-proxy 127.0.0.1:10801` and the matching `ipc 41993` command.
+- OpenCode cannot use `socks5h://` directly (`UnsupportedProxyProtocol`), so it must connect to `openhop-blood` over HTTP on `127.0.0.1:41987`.
+- Add the other two VPS tunnels on `127.0.0.1:10802` and `127.0.0.1:10803`, then pass all three comma-separated to `--custom-proxy`.
+- Public free HTTP proxies hit `429 free-limit` inside OpenCode v2.6.7 (`52.66.75.162:3128` tested).
+- Bare `curl` with `Authorization: Bearer public` returns `429` even on a clean IP (`2401:4900:884c:efc3:9865:ab1f:c89:de5`).
+- Test egress with `opencode --standalone run --archived -m opencode/mimo-v2.6-flash-free "reply with just ok"` and `OUC_EXTRAS_PORT=49999`.
