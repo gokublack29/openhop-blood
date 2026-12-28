@@ -2,12 +2,13 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::collections::VecDeque;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -145,10 +146,27 @@ impl Default for State {
 
 impl State {
     fn push_log(&mut self, line: impl Into<String>) {
+        let msg = line.into();
         if self.logs.len() >= MAX_LOG_LINES {
             self.logs.pop_front();
         }
-        self.logs.push_back(line.into());
+        append_persistent_log(&msg);
+        self.logs.push_back(msg);
+    }
+}
+
+fn append_persistent_log(msg: &str) {
+    let bin = find_core_binary();
+    let log_path = bin
+        .parent()
+        .map(|d| d.join("openhop.log"))
+        .unwrap_or_else(|| PathBuf::from("openhop.log"));
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(file, "[{ts}] {msg}");
     }
 }
 

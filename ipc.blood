@@ -94,6 +94,34 @@ priv fn split_head_body(raw: str) -> (str, str) {
     (raw.clone(), "")
 }
 
+priv fn strip_query(path: str) -> str {
+    if path.contains("?") {
+        let q = path.find("?") catch { std.NotFound => return path.clone() }
+        return path[0..q].clone()
+    }
+    path.clone()
+}
+
+priv fn append_log(state_path: str, now_s: u64, msg: str) needs { std.sys.Fs } {
+    if state_path.is_empty() {
+        return
+    }
+    let log_path = "${state_path}.log"
+    let existing = std.sys.Fs.read_text(log_path) catch {
+        std.sys.IoError => ""
+        std.Malformed => ""
+    }
+    let trimmed = if existing.len() > 262144 {
+        existing[(existing.len() - 131072)..existing.len()].clone()
+    } else {
+        existing
+    }
+    let line = "${trimmed}[${now_s}] ${msg}\n"
+    std.sys.Fs.write_atomic(log_path, std.bytes.of_str(line)) catch {
+        std.sys.IoError => return
+    }
+}
+
 priv fn perform_rotation(mut ctx: IpcContext, now_s: u64, reset_backoff: bool) -> RotationResult needs { NetShim, std.sys.Process, std.sys.Fs } {
     sync_mode(mut ctx.guard, ctx.cfg.mode)
     let res = rotate_egress(ctx.cfg, ctx.guard.custom_index)
@@ -109,6 +137,7 @@ priv fn perform_rotation(mut ctx: IpcContext, now_s: u64, reset_backoff: bool) -
         }
         ctx.guard.last_ok_hop = now_s
     }
+    append_log(ctx.state_path, now_s, "rotate mode=${res.mode} ok=${res.ok} idx=${res.custom_index} failed_hops=${ctx.guard.failed_hops} backoff_until=${ctx.guard.backoff_until} detail=${res.detail}")
     save_guard_if_dirty(ctx.state_path, mut ctx.guard) catch {
         std.sys.IoError => return RotationResult {
             ok: false,
@@ -135,10 +164,11 @@ pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str need
         return http_json_response(400, "Bad Request", "{\"error\":\"malformed\"}")
     }
     let method = parts[0]
-    let path = parts[1]
+    let path = strip_query(parts[1])
     let has_origin = false
     let saw_ct = false
     let is_json = false
+    let has_openhop_token = false
     for i in 1..lines.len() {
         let line = lines[i].trim()
         if line.contains(":") {
@@ -147,6 +177,9 @@ pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str need
             let hval = ascii_lower(line[(colon + 1)..line.len()].trim())
             if hname == "origin" {
                 has_origin = true
+            }
+            if hname == "x-openhop-token" && !hval.is_empty() {
+                has_openhop_token = true
             }
             if hname == "content-type" {
                 if saw_ct {
@@ -162,7 +195,7 @@ pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str need
     if has_origin {
         return http_json_response(403, "Forbidden", "{\"error\":\"origin rejected\"}")
     }
-    if method == "POST" && !is_json {
+    if method == "POST" && !is_json && !has_openhop_token {
         return http_json_response(415, "Unsupported Media Type", "{\"error\":\"json required\"}")
     }
     if method == "GET" && path == "/health" {
@@ -373,5 +406,9 @@ test "ipc endpoints rotate custom pool, respect cooldown, and enforce csrf" {
         assert rn.contains("\"ok\":true") && rn.contains("\"custom_index\":0")
         let r5 = handle_ipc_request("GET /nope HTTP/1.1\r\n\r\n", mut ctx, 107)
         assert r5.starts_with("HTTP/1.1 404 Not Found")
+        let qs = handle_ipc_request("GET /chat/state?v=2.6.0 HTTP/1.1\r\n\r\n", mut ctx, 108)
+        assert qs.starts_with("HTTP/1.1 200 OK") && qs.contains("\"mode\":\"custom\"")
+        let tok = handle_ipc_request("POST /chat/wait HTTP/1.0\r\nX-Openhop-Token: abc\r\n\r\n{\"session\":\"ses_tok12345\",\"attempt\":1}", mut ctx, 109)
+        assert tok.starts_with("HTTP/1.1 200 OK") && tok.contains("\"do\":\"wait\"")
     }
 }
