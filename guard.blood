@@ -5,6 +5,7 @@ pub const BACKOFF_MAX_SECONDS: u64 = 1800
 pub const FAILED_HOPS_MAX: u64 = 8
 pub const TOR_AUTO_TRIES: u64 = 5
 pub const WALL_WINDOW_SECONDS: u64 = 300
+pub const BURNED_TTL_SECONDS: u64 = 86400
 
 pub fn backoff_seconds(failures: u64) -> u64 {
     if failures == 0 {
@@ -26,6 +27,7 @@ pub struct GuardState {
     pub last_rotate_s: u64 = 0,
     pub last_rotate_ok: bool = false,
     pub last_rotate_detail: str = "",
+    pub burned_prefixes: Map<str, u64> = Map.new(),
     pub dirty: bool = false,
 }
 
@@ -49,8 +51,45 @@ pub fn new_guard_state() -> GuardState {
         last_rotate_s: 0,
         last_rotate_ok: false,
         last_rotate_detail: "",
+        burned_prefixes: Map.new(),
         dirty: false,
     }
+}
+
+pub fn prune_burned(mut state: GuardState, now_s: u64) {
+    let keep: Map<str, u64> = Map.new()
+    let removed = false
+    for k in state.burned_prefixes.keys() {
+        if state.burned_prefixes.lookup(k) is .Some(ts) {
+            if now_s >= ts && now_s - ts < BURNED_TTL_SECONDS {
+                keep.insert(k.clone(), ts)
+            } else {
+                removed = true
+            }
+        }
+    }
+    if removed {
+        state.burned_prefixes = keep
+        state.dirty = true
+    }
+}
+
+pub fn mark_burned(mut state: GuardState, prefix: str, now_s: u64) {
+    if prefix.is_empty() {
+        return
+    }
+    state.burned_prefixes.insert(prefix.clone(), now_s)
+    state.dirty = true
+}
+
+pub fn is_burned(state: GuardState, prefix: str, now_s: u64) -> bool {
+    if prefix.is_empty() {
+        return false
+    }
+    if state.burned_prefixes.lookup(prefix) is .Some(ts) {
+        return now_s >= ts && now_s - ts < BURNED_TTL_SECONDS
+    }
+    false
 }
 
 pub fn load_guard_state(path: str) -> GuardState needs { std.sys.Fs } {
@@ -129,4 +168,13 @@ test "guard resets failed_hops after quiet window" {
     s.last_rotate_s = 1300
     assert note_wall(mut s, .Warp, 1315)
     assert s.failed_hops == 8 && s.backoff_until > 1315
+}
+
+test "guard tracks burned /64 prefixes with 24h expiry" {
+    let s = new_guard_state()
+    mark_burned(mut s, "2a09:bac5:3fdc:11cd", 1000)
+    assert is_burned(s, "2a09:bac5:3fdc:11cd", 2000)
+    assert !is_burned(s, "2a09:bac5:3fdc:11cd", 1000 + BURNED_TTL_SECONDS)
+    prune_burned(mut s, 1000 + BURNED_TTL_SECONDS)
+    assert s.burned_prefixes.is_empty()
 }

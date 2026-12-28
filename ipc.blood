@@ -124,7 +124,7 @@ priv fn append_log(state_path: str, now_s: u64, msg: str) needs { std.sys.Fs } {
 
 priv fn perform_rotation(mut ctx: IpcContext, now_s: u64, reset_backoff: bool) -> RotationResult needs { NetShim, std.sys.Process, std.sys.Fs } {
     sync_mode(mut ctx.guard, ctx.cfg.mode)
-    let res = rotate_egress(ctx.cfg, ctx.guard.custom_index)
+    let res = rotate_egress(ctx.cfg, mut ctx.guard, now_s)
     ctx.guard.custom_index = res.custom_index
     ctx.guard.last_rotate_s = now_s
     ctx.guard.last_rotate_ok = res.ok

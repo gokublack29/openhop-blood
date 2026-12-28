@@ -154,9 +154,10 @@ pub fn main() -> u8 {
             }
             let guard = load_guard_state(state_path)
             sync_mode(mut guard, cfg.mode)
-            let res = rotate_egress(cfg, guard.custom_index)
+            let now_s = net_unix_seconds()
+            let res = rotate_egress(cfg, mut guard, now_s)
             guard.custom_index = res.custom_index
-            guard.last_rotate_s = net_unix_seconds()
+            guard.last_rotate_s = now_s
             guard.last_rotate_ok = res.ok
             guard.last_rotate_detail = res.detail.clone()
             guard.dirty = true

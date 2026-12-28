@@ -81,8 +81,12 @@ priv fn run_warp_cmd(sub: str) -> bool needs { std.sys.Process } {
     true
 }
 
-pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process } {
+pub fn rotate_warp(custom_index: u64, mut guard: GuardState, now_s: u64) -> RotationResult needs { std.sys.Process } {
+    prune_burned(mut guard, now_s)
     let old_ip = probe_warp_ip()
+    if !old_ip.is_empty() {
+        mark_burned(mut guard, ipv6_prefix_64(old_ip), now_s)
+    }
     let keys_ok = run_warp_cmd("tunnel rotate-keys")
     let reset_ok = run_warp_cmd("tunnel endpoint reset")
     if !run_warp_cmd("disconnect") {
@@ -108,6 +112,17 @@ pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process 
         let _ = run_warp_cmd("connect")
         let reg_ip = probe_warp_ip()
         let changed = ip_changed(old_ip, reg_ip)
+        let reg_prefix = ipv6_prefix_64(reg_ip)
+        let reused_burned = !reg_ip.is_empty() && is_burned(guard, reg_prefix, now_s)
+        if reused_burned {
+            let count = guard.burned_prefixes.len()
+            return RotationResult {
+                ok: false,
+                mode: "warp",
+                detail: "warp pool reused burned /64 ${reg_prefix} (${count} burned) - switch to tor/custom",
+                custom_index: custom_index,
+            }
+        }
         let detail = "warp reregister ${old_ip} -> ${reg_ip} (changed=${changed})"
         return RotationResult {
             ok: changed,
@@ -121,6 +136,16 @@ pub fn rotate_warp(custom_index: u64) -> RotationResult needs { std.sys.Process 
             ok: false,
             mode: "warp",
             detail: "warp probe failed after connect (${old_ip} -> empty)",
+            custom_index: custom_index,
+        }
+    }
+    let new_prefix = ipv6_prefix_64(new_ip)
+    if is_burned(guard, new_prefix, now_s) {
+        let count = guard.burned_prefixes.len()
+        return RotationResult {
+            ok: false,
+            mode: "warp",
+            detail: "warp pool reused burned /64 ${new_prefix} (${count} burned) - switch to tor/custom",
             custom_index: custom_index,
         }
     }
@@ -225,9 +250,10 @@ pub fn rotate_custom(custom_proxy: str, current_index: u64) -> RotationResult {
     }
 }
 
-pub fn rotate_egress(cfg: EgressConfig, custom_index: u64) -> RotationResult needs { NetShim, std.sys.Process } {
+pub fn rotate_egress(cfg: EgressConfig, mut guard: GuardState, now_s: u64) -> RotationResult needs { NetShim, std.sys.Process } {
+    let custom_index = guard.custom_index
     match cfg.mode {
-        .Warp => rotate_warp(custom_index)
+        .Warp => rotate_warp(custom_index, mut guard, now_s)
         .Tor => rotate_tor(9051, custom_index)
         .Custom => rotate_custom(cfg.custom_proxy, custom_index)
         .Vpn => RotationResult {
