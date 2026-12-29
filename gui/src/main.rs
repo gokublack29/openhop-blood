@@ -155,12 +155,27 @@ impl State {
     }
 }
 
-fn append_persistent_log(msg: &str) {
+fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("OpenHop Blood");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
     let bin = find_core_binary();
-    let log_path = bin
-        .parent()
-        .map(|d| d.join("openhop.log"))
-        .unwrap_or_else(|| PathBuf::from("openhop.log"));
+    bin.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn append_persistent_log(msg: &str) {
+    let log_path = app_data_dir().join("openhop.log");
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -317,6 +332,17 @@ fn spawn_hidden(bin: &PathBuf, args: &[String]) -> std::io::Result<Child> {
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(target_os = "macos")]
+    {
+        let current = std::env::var("PATH").unwrap_or_default();
+        let extra = "/opt/homebrew/bin:/usr/local/bin:/Applications/Cloudflare WARP.app/Contents/Resources";
+        let merged = if current.is_empty() {
+            format!("{extra}:/usr/bin:/bin:/usr/sbin:/sbin")
+        } else {
+            format!("{current}:{extra}")
+        };
+        cmd.env("PATH", merged);
+    }
     cmd.spawn()
 }
 
@@ -329,10 +355,7 @@ fn start_services(s: &mut State) {
         s.push_log(format!("Missing binary: {}", bin.display()));
         return;
     }
-    let state_file = bin
-        .parent()
-        .map(|d| d.join("openhop-state.json"))
-        .unwrap_or_else(|| PathBuf::from("openhop-state.json"));
+    let state_file = app_data_dir().join("openhop-state.json");
     let mut shared_flags = vec![
         "--mode".to_string(),
         s.mode.as_str().to_string(),
@@ -400,16 +423,39 @@ fn stop_services(s: &mut State) {
     s.status = probe_all();
 }
 
+fn find_opencode_binary() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .map(|p| p.join(".opencode").join("bin").join("opencode.exe"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("opencode.exe"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let local = home.join(".opencode").join("bin").join("opencode");
+            if local.exists() {
+                return local;
+            }
+        }
+        for candidate in ["/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"] {
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                return p;
+            }
+        }
+        PathBuf::from("opencode")
+    }
+}
+
 fn launch_opencode_proxied(s: &mut State) {
     if !s.running {
         start_services(s);
     }
     let proxy_url = format!("http://127.0.0.1:{PROXY_PORT}");
-    let oc_exe = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .map(|p| p.join(".opencode").join("bin").join("opencode.exe"))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("opencode.exe"));
+    let oc_exe = find_opencode_binary();
     let mut cmd = Command::new(&oc_exe);
     cmd.env("HTTP_PROXY", &proxy_url)
         .env("HTTPS_PROXY", &proxy_url)
@@ -442,7 +488,19 @@ fn copy_proxy_url(s: &mut State) {
         })
         .map(|st| st.success())
         .unwrap_or(false);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    let ok = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(url.as_bytes())?;
+            }
+            child.wait()
+        })
+        .map(|st| st.success())
+        .unwrap_or(false);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let ok = false;
 
     if ok {

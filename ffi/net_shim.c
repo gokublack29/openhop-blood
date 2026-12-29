@@ -159,6 +159,10 @@ int32_t oh_poll_pair(uint64_t a_handle, uint64_t b_handle, uint32_t timeout_ms, 
 #include <time.h>
 #include <unistd.h>
 
+#include <stdatomic.h>
+#include <pthread.h>
+#include <stdlib.h>
+
 typedef int oh_sock_t;
 #define OH_INVALID_SOCK (-1)
 #define oh_close_raw(s) close(s)
@@ -459,8 +463,6 @@ int32_t oh_shutdown_wr(uint64_t handle) {
     return oh_shutdown_raw((oh_sock_t)(handle - 1ULL)) == 0 ? 0 : -1;
 }
 
-#ifdef _WIN32
-static volatile LONG oh_active_relays = 0;
 #define OH_MAX_RELAYS 64
 
 struct oh_relay_args {
@@ -510,6 +512,9 @@ static void oh_run_relay(oh_sock_t client, oh_sock_t upstream, uint32_t idle_ms)
     oh_close_raw(upstream);
 }
 
+#ifdef _WIN32
+static volatile LONG oh_active_relays = 0;
+
 static DWORD WINAPI oh_relay_thread(LPVOID param) {
     struct oh_relay_args *a = (struct oh_relay_args *)param;
     oh_run_relay(a->client, a->upstream, a->idle_ms);
@@ -544,11 +549,40 @@ int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_
     return 0;
 }
 #else
+static atomic_int oh_active_relays = 0;
+
+static void *oh_relay_thread(void *param) {
+    struct oh_relay_args *a = (struct oh_relay_args *)param;
+    oh_run_relay(a->client, a->upstream, a->idle_ms);
+    free(a);
+    atomic_fetch_sub(&oh_active_relays, 1);
+    return NULL;
+}
+
 int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_t idle_ms) {
-    (void)client_handle;
-    (void)upstream_handle;
-    (void)idle_ms;
-    return -1;
+    if (client_handle == 0 || upstream_handle == 0) {
+        return -1;
+    }
+    if (atomic_fetch_add(&oh_active_relays, 1) >= OH_MAX_RELAYS) {
+        atomic_fetch_sub(&oh_active_relays, 1);
+        return -1;
+    }
+    struct oh_relay_args *a = (struct oh_relay_args *)malloc(sizeof(struct oh_relay_args));
+    if (a == NULL) {
+        atomic_fetch_sub(&oh_active_relays, 1);
+        return -1;
+    }
+    a->client = (oh_sock_t)(client_handle - 1ULL);
+    a->upstream = (oh_sock_t)(upstream_handle - 1ULL);
+    a->idle_ms = idle_ms;
+    pthread_t th;
+    if (pthread_create(&th, NULL, oh_relay_thread, a) != 0) {
+        free(a);
+        atomic_fetch_sub(&oh_active_relays, 1);
+        return -1;
+    }
+    pthread_detach(th);
+    return 0;
 }
 #endif
 

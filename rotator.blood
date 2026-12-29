@@ -32,8 +32,8 @@ pub fn ipv6_prefix_64(ip: str) -> str {
     std.text.join(out, ":")
 }
 
-priv fn probe_warp_ip() -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("curl.exe")
+priv fn probe_warp_ip_with(bin: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
     cmd.args.push("-sS")
     cmd.args.push("--max-time")
     cmd.args.push("5")
@@ -46,8 +46,8 @@ priv fn probe_warp_ip() -> str needs { std.sys.Process } {
     cmd.args.push("127.0.0.1:40000")
     cmd.args.push("https://api64.ipify.org")
     let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError => return ""
         std.sys.Nonzero => return ""
+        err => fail err
     }
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(out.stdout)
@@ -55,6 +55,14 @@ priv fn probe_warp_ip() -> str needs { std.sys.Process } {
         std.Malformed => return ""
     }
     text.trim().clone()
+}
+
+priv fn probe_warp_ip() -> str needs { std.sys.Process } {
+    probe_warp_ip_with("curl") catch {
+        std.sys.IoError => probe_warp_ip_with("curl.exe") catch {
+            std.sys.IoError => ""
+        }
+    }
 }
 
 pub fn ip_changed(old_ip: str, new_ip: str) -> bool {
