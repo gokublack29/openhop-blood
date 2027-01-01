@@ -687,7 +687,8 @@ fn launch_opencode_proxied(s: &mut State) {
     let proxy_url = format!("http://127.0.0.1:{PROXY_PORT}");
     let oc_exe = find_opencode_binary();
     let mut cmd = Command::new(&oc_exe);
-    cmd.env("HTTP_PROXY", &proxy_url)
+    cmd.arg("--standalone")
+        .env("HTTP_PROXY", &proxy_url)
         .env("HTTPS_PROXY", &proxy_url)
         .env("http_proxy", &proxy_url)
         .env("https_proxy", &proxy_url)
