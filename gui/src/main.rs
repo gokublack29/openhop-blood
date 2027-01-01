@@ -149,6 +149,7 @@ struct State {
     mode: Mode,
     running_mode: Option<Mode>,
     custom_proxy: String,
+    extra_proxy_count: usize,
     custom_type: ProxyKind,
     running: bool,
     rotating: bool,
@@ -172,6 +173,7 @@ impl Default for State {
             mode: Mode::Warp,
             running_mode: None,
             custom_proxy: DEFAULT_CUSTOM_PROXY.to_string(),
+            extra_proxy_count: 0,
             custom_type: ProxyKind::Socks5,
             running: false,
             rotating: false,
@@ -551,6 +553,18 @@ fn spawn_hidden(bin: &PathBuf, args: &[String]) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
+fn load_extra_proxies() -> Vec<String> {
+    let path = app_data_dir().join("Webshare 10 proxies.txt");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
 fn start_services(s: &mut State) {
     if s.running {
         return;
@@ -567,9 +581,16 @@ fn start_services(s: &mut State) {
         "--state".to_string(),
         state_file.display().to_string(),
     ];
+    let mut effective_custom = s.custom_proxy.clone();
     if s.mode == Mode::Custom {
+        let extras = load_extra_proxies();
+        s.extra_proxy_count = extras.len();
+        if !extras.is_empty() {
+            effective_custom = format!("{effective_custom},{}", extras.join(","));
+            s.push_log(format!("Loaded {} Webshare proxies.", extras.len()));
+        }
         shared_flags.push("--custom-proxy".to_string());
-        shared_flags.push(s.custom_proxy.clone());
+        shared_flags.push(effective_custom);
         shared_flags.push("--custom-type".to_string());
         shared_flags.push(s.custom_type.as_str().to_string());
     }
@@ -1008,6 +1029,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         );
     }
 
+    let custom_hint = if s.extra_proxy_count > 0 {
+        format!("{} + {} Webshare", s.custom_proxy, s.extra_proxy_count)
+    } else {
+        s.custom_proxy.clone()
+    };
     if s.mode == Mode::Custom {
         let custom_row = row()
             .w_full()
@@ -1018,7 +1044,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 col()
                     .gap(2.0)
                     .child(text("Custom upstream").font(type_::SECTION).color(t.text_secondary))
-                    .child(text(&s.custom_proxy).font(type_::MONO_CAPTION).color(t.text)),
+                    .child(text(custom_hint).font(type_::MONO_CAPTION).color(t.text)),
             )
             .child(
                 row()
@@ -1246,6 +1272,7 @@ fn main() {
     app.init(move || State {
         handle: Some(handle),
         status: probe_all(),
+        extra_proxy_count: load_extra_proxies().len(),
         ..State::default()
     })
     .on_ready(move |_| {

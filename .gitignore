@@ -9,3 +9,7 @@
 /openhop_blood
 gui/target/
 gui/*.png
+Webshare*.txt
+openhop-state.json
+openhop-state.json.log
+openhop.log
