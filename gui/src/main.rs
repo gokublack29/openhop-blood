@@ -27,7 +27,10 @@ const VPS_TUNNELS: [(&str, u16); 3] = [
     ("kabila", 10802),
     ("partha", 10803),
 ];
-const DEFAULT_CUSTOM_PROXY: &str = "127.0.0.1:10801,127.0.0.1:10802,127.0.0.1:10803";
+const ADHI_WARP_LOCAL_PORT: u16 = 40001;
+const ADHI_WARP_REMOTE_PORT: u16 = 40000;
+const DEFAULT_CUSTOM_PROXY: &str =
+    "127.0.0.1:10801,127.0.0.1:10802,127.0.0.1:10803,127.0.0.1:40001";
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -395,10 +398,13 @@ fn probe_port(port: u16) -> bool {
 }
 
 fn probe_all() -> PortStatus {
-    let tunnels_up = VPS_TUNNELS
+    let mut tunnels_up = VPS_TUNNELS
         .iter()
         .filter(|(_, port)| probe_port(*port))
         .count() as u8;
+    if probe_port(ADHI_WARP_LOCAL_PORT) {
+        tunnels_up += 1;
+    }
     PortStatus {
         warp: probe_port(WARP_PORT),
         tor_socks: probe_port(TOR_SOCKS_PORT),
@@ -407,6 +413,25 @@ fn probe_all() -> PortStatus {
         proxy: probe_port(PROXY_PORT),
         ipc: probe_port(IPC_PORT),
     }
+}
+
+fn ssh_forward_args(host: &str, local_port: u16, remote_port: u16) -> Vec<String> {
+    vec![
+        "-N".to_string(),
+        "-L".to_string(),
+        format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=5".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=30".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        host.to_string(),
+    ]
 }
 
 fn ssh_tunnel_args(host: &str, port: u16) -> Vec<String> {
@@ -447,6 +472,27 @@ fn spawn_vps_tunnels(handle: Option<AppHandle<State>>, logs: &mut Vec<String>) -
             }
             Err(err) => {
                 logs.push(format!("Failed to start SSH tunnel {host}: {err}"));
+            }
+        }
+    }
+    if probe_port(ADHI_WARP_LOCAL_PORT) {
+        logs.push(format!(
+            "adhi WARP tunnel already listening on 127.0.0.1:{ADHI_WARP_LOCAL_PORT}."
+        ));
+    } else {
+        let args = ssh_forward_args("adhi", ADHI_WARP_LOCAL_PORT, ADHI_WARP_REMOTE_PORT);
+        match spawn_hidden(&ssh_bin, &args) {
+            Ok(mut child) => {
+                if let Some(err) = child.stderr.take() {
+                    pipe_reader(err, "ssh!", handle);
+                }
+                logs.push(format!(
+                    "Started adhi WARP forward on 127.0.0.1:{ADHI_WARP_LOCAL_PORT}."
+                ));
+                spawned.push(child);
+            }
+            Err(err) => {
+                logs.push(format!("Failed to start adhi WARP forward: {err}"));
             }
         }
     }
@@ -881,7 +927,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         )
         .child(badge);
 
-    let vps_addr = format!("{}/{} up (10801..10803)", s.status.tunnels_up, VPS_TUNNELS.len());
+    let vps_addr = format!(
+        "{}/{} up (10801..3, 40001)",
+        s.status.tunnels_up,
+        VPS_TUNNELS.len() + 1
+    );
     let (upstream_title, upstream_addr, upstream_up) = match s.mode {
         Mode::Tor => (
             "Tor",
@@ -1285,9 +1335,11 @@ mod tests {
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert!(args.contains(&"ExitOnForwardFailure=yes".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("adhi"));
+        let fwd = ssh_forward_args("adhi", ADHI_WARP_LOCAL_PORT, ADHI_WARP_REMOTE_PORT);
+        assert!(fwd.contains(&"127.0.0.1:40001:127.0.0.1:40000".to_string()));
         assert_eq!(
             State::default().custom_proxy,
-            "127.0.0.1:10801,127.0.0.1:10802,127.0.0.1:10803"
+            "127.0.0.1:10801,127.0.0.1:10802,127.0.0.1:10803,127.0.0.1:40001"
         );
     }
 }
