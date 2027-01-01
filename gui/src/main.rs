@@ -22,6 +22,12 @@ const TOR_CTRL_PORT: u16 = 9051;
 const PROXY_PORT: u16 = 41987;
 const IPC_PORT: u16 = 41993;
 const MAX_LOG_LINES: usize = 8;
+const VPS_TUNNELS: [(&str, u16); 3] = [
+    ("adhi", 10801),
+    ("kabila", 10802),
+    ("partha", 10803),
+];
+const DEFAULT_CUSTOM_PROXY: &str = "127.0.0.1:10801,127.0.0.1:10802,127.0.0.1:10803";
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -93,6 +99,7 @@ struct PortStatus {
     warp: bool,
     tor_socks: bool,
     tor_ctrl: bool,
+    tunnels_up: u8,
     proxy: bool,
     ipc: bool,
 }
@@ -109,6 +116,7 @@ struct IpcSnapshot {
 struct Children {
     proxy: Option<Child>,
     ipc: Option<Child>,
+    tunnels: Vec<Child>,
 }
 
 impl Children {
@@ -118,6 +126,10 @@ impl Children {
             let _ = child.wait();
         }
         if let Some(mut child) = self.ipc.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for mut child in self.tunnels.drain(..) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -156,7 +168,7 @@ impl Default for State {
         Self {
             mode: Mode::Warp,
             running_mode: None,
-            custom_proxy: "127.0.0.1:10808".to_string(),
+            custom_proxy: DEFAULT_CUSTOM_PROXY.to_string(),
             custom_type: ProxyKind::Socks5,
             running: false,
             rotating: false,
@@ -171,6 +183,7 @@ impl Default for State {
             children: Arc::new(Mutex::new(Children {
                 proxy: None,
                 ipc: None,
+                tunnels: Vec::new(),
             })),
             handle: None,
         }
@@ -382,13 +395,62 @@ fn probe_port(port: u16) -> bool {
 }
 
 fn probe_all() -> PortStatus {
+    let tunnels_up = VPS_TUNNELS
+        .iter()
+        .filter(|(_, port)| probe_port(*port))
+        .count() as u8;
     PortStatus {
         warp: probe_port(WARP_PORT),
         tor_socks: probe_port(TOR_SOCKS_PORT),
         tor_ctrl: probe_port(TOR_CTRL_PORT),
+        tunnels_up,
         proxy: probe_port(PROXY_PORT),
         ipc: probe_port(IPC_PORT),
     }
+}
+
+fn ssh_tunnel_args(host: &str, port: u16) -> Vec<String> {
+    vec![
+        "-N".to_string(),
+        "-D".to_string(),
+        format!("127.0.0.1:{port}"),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=5".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=30".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        host.to_string(),
+    ]
+}
+
+fn spawn_vps_tunnels(handle: Option<AppHandle<State>>, logs: &mut Vec<String>) -> Vec<Child> {
+    let ssh_bin = PathBuf::from(if cfg!(target_os = "windows") { "ssh.exe" } else { "ssh" });
+    let mut spawned = Vec::new();
+    for (host, port) in VPS_TUNNELS {
+        if probe_port(port) {
+            logs.push(format!("VPS tunnel {host} already listening on 127.0.0.1:{port}."));
+            continue;
+        }
+        let args = ssh_tunnel_args(host, port);
+        match spawn_hidden(&ssh_bin, &args) {
+            Ok(mut child) => {
+                if let Some(err) = child.stderr.take() {
+                    pipe_reader(err, "ssh!", handle.clone());
+                }
+                logs.push(format!("Started SSH tunnel {host} on 127.0.0.1:{port}."));
+                spawned.push(child);
+            }
+            Err(err) => {
+                logs.push(format!("Failed to start SSH tunnel {host}: {err}"));
+            }
+        }
+    }
+    spawned
 }
 
 fn pipe_reader<R: std::io::Read + Send + 'static>(
@@ -470,9 +532,25 @@ fn start_services(s: &mut State) {
     let mut ipc_args = vec!["ipc".to_string(), IPC_PORT.to_string()];
     ipc_args.extend(shared_flags);
 
+    let mut tunnel_children = Vec::new();
+    if s.mode == Mode::Custom
+        && s.custom_type == ProxyKind::Socks5
+        && s.custom_proxy == DEFAULT_CUSTOM_PROXY
+    {
+        let mut tunnel_logs = Vec::new();
+        tunnel_children = spawn_vps_tunnels(s.handle.clone(), &mut tunnel_logs);
+        for line in tunnel_logs {
+            s.push_log(line);
+        }
+    }
+
     let mut proxy_child = match spawn_hidden(&bin, &proxy_args) {
         Ok(c) => c,
         Err(err) => {
+            for mut t in tunnel_children {
+                let _ = t.kill();
+                let _ = t.wait();
+            }
             s.push_log(format!("Failed to start proxy: {err}"));
             return;
         }
@@ -489,6 +567,10 @@ fn start_services(s: &mut State) {
         Err(err) => {
             let _ = proxy_child.kill();
             let _ = proxy_child.wait();
+            for mut t in tunnel_children {
+                let _ = t.kill();
+                let _ = t.wait();
+            }
             s.push_log(format!("Failed to start IPC: {err}"));
             return;
         }
@@ -504,6 +586,7 @@ fn start_services(s: &mut State) {
         guard.stop_all();
         guard.proxy = Some(proxy_child);
         guard.ipc = Some(ipc_child);
+        guard.tunnels = tunnel_children;
     }
     s.running = true;
     s.running_mode = Some(s.mode);
@@ -798,17 +881,19 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         )
         .child(badge);
 
+    let vps_addr = format!("{}/{} up (10801..10803)", s.status.tunnels_up, VPS_TUNNELS.len());
     let (upstream_title, upstream_addr, upstream_up) = match s.mode {
         Mode::Tor => (
             "Tor",
             if s.status.tor_ctrl {
-                "127.0.0.1:9050 / 9051"
+                "127.0.0.1:9050 / 9051".to_string()
             } else {
-                "127.0.0.1:9050 (ctrl off)"
+                "127.0.0.1:9050 (ctrl off)".to_string()
             },
             s.status.tor_socks,
         ),
-        _ => ("WARP", "127.0.0.1:40000", s.status.warp),
+        Mode::Custom => ("VPS SSH", vps_addr, s.status.tunnels_up > 0),
+        _ => ("WARP", "127.0.0.1:40000".to_string(), s.status.warp),
     };
 
     let statuses = row()
@@ -816,9 +901,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .gap(10.0)
         .child(status_card(
             upstream_title,
-            upstream_addr,
+            &upstream_addr,
             upstream_up,
-            s.mode == Mode::Warp || s.mode == Mode::Tor,
+            s.mode == Mode::Warp || s.mode == Mode::Tor || (s.mode == Mode::Custom && s.running),
         ))
         .child(status_card(
             "Proxy",
@@ -1082,6 +1167,7 @@ fn main() {
                     warp: true,
                     tor_socks: false,
                     tor_ctrl: false,
+                    tunnels_up: 0,
                     proxy: true,
                     ipc: true,
                 };
@@ -1095,6 +1181,7 @@ fn main() {
                     warp: true,
                     tor_socks: false,
                     tor_ctrl: false,
+                    tunnels_up: 3,
                     proxy: false,
                     ipc: false,
                 };
@@ -1188,5 +1275,19 @@ mod tests {
         assert_eq!(snap.last_rotate_detail, "warp pool reused burned /64");
         assert_eq!(format_backoff(2090, 2000), Some("1m 30s".to_string()));
         assert_eq!(format_backoff(1900, 2000), None);
+    }
+
+    #[test]
+    fn ssh_tunnel_args_bind_loopback_socks5_only() {
+        let args = ssh_tunnel_args("adhi", 10801);
+        assert!(args.contains(&"-N".to_string()));
+        assert!(args.contains(&"127.0.0.1:10801".to_string()));
+        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.contains(&"ExitOnForwardFailure=yes".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("adhi"));
+        assert_eq!(
+            State::default().custom_proxy,
+            "127.0.0.1:10801,127.0.0.1:10802,127.0.0.1:10803"
+        );
     }
 }
