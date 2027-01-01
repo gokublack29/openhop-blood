@@ -358,8 +358,9 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) n
             return
         }
     }
+    let watch_path = if is_opencode_host(req.host) { state_path } else { "" }
     if is_opencode_host(req.host) {
-        std.sys.Stdio.write_out("route ok ${req.method} ${req.host}:${req.port} mode=${mode_name(cfg.mode)}\n") catch {
+        std.sys.Stdio.write_out("route ok ${req.method} ${req.host}:${req.port} mode=${mode_name(cfg.mode)} idx=${start_index}\n") catch {
             std.sys.IoError => { net_close(upstream); net_close(client); return }
         }
     }
@@ -373,7 +374,7 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) n
             NetError.RecvFailed => { net_close(upstream); net_close(client); return }
             NetError.Timeout => { net_close(upstream); net_close(client); return }
         }
-        if !net_relay_async(client, upstream, RELAY_IDLE_TICKS_MAX * RELAY_POLL_MS) {
+        if !net_relay_async_watched(client, upstream, RELAY_IDLE_TICKS_MAX * RELAY_POLL_MS, watch_path) {
             net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
             net_close(upstream)
             net_close(client)
@@ -389,7 +390,7 @@ pub fn handle_proxy_client(client: Socket, cfg: EgressConfig, state_path: str) n
         NetError.RecvFailed => { net_close(upstream); net_close(client); return }
         NetError.Timeout => { net_close(upstream); net_close(client); return }
     }
-    if !net_relay_async(client, upstream, RELAY_IDLE_TICKS_MAX * RELAY_POLL_MS) {
+    if !net_relay_async_watched(client, upstream, RELAY_IDLE_TICKS_MAX * RELAY_POLL_MS, watch_path) {
         net_relay(client, upstream, RELAY_IDLE_TICKS_MAX, RELAY_POLL_MS)
         net_close(upstream)
         net_close(client)

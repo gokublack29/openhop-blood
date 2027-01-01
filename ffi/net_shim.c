@@ -464,25 +464,90 @@ int32_t oh_shutdown_wr(uint64_t handle) {
 }
 
 #define OH_MAX_RELAYS 64
+#define OH_STATE_PATH_MAX 512
 
 struct oh_relay_args {
     oh_sock_t client;
     oh_sock_t upstream;
     uint32_t idle_ms;
+    char state_path[OH_STATE_PATH_MAX];
 };
 
-static void oh_run_relay(oh_sock_t client, oh_sock_t upstream, uint32_t idle_ms) {
+static int oh_json_u64(const char *buf, const char *key, uint64_t *out) {
+    const char *p = strstr(buf, key);
+    if (p == NULL) {
+        return 0;
+    }
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p < '0' || *p > '9') {
+        return 0;
+    }
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10ULL + (uint64_t)(*p - '0');
+        p++;
+    }
+    *out = v;
+    return 1;
+}
+
+static int oh_read_rotate_sig(const char *path, uint64_t *out_sig) {
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return 0;
+    }
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    uint64_t rot = 0;
+    uint64_t idx = 0;
+    int has_rot = oh_json_u64(buf, "\"last_rotate_s\":", &rot);
+    int has_idx = oh_json_u64(buf, "\"custom_index\":", &idx);
+    if (!has_rot && !has_idx) {
+        return 0;
+    }
+    *out_sig = (rot << 16) ^ idx;
+    return 1;
+}
+
+static int oh_rotate_changed(const char *state_path, int has_init, uint64_t init_sig) {
+    if (state_path == NULL || state_path[0] == '\0') {
+        return 0;
+    }
+    uint64_t cur = 0;
+    if (!oh_read_rotate_sig(state_path, &cur)) {
+        return 0;
+    }
+    return has_init && cur != init_sig;
+}
+
+static void oh_run_relay(oh_sock_t client, oh_sock_t upstream, uint32_t idle_ms, const char *state_path) {
     char buf[16384];
     int client_open = 1;
     int upstream_open = 1;
     uint64_t last_active = oh_now_ms();
+    uint64_t init_sig = 0;
+    int has_init = oh_read_rotate_sig(state_path, &init_sig);
     while (client_open || upstream_open) {
         if (oh_now_ms() - last_active >= (uint64_t)idle_ms) {
             break;
         }
+        if (oh_rotate_changed(state_path, has_init, init_sig)) {
+            break;
+        }
         int watch = (client_open ? 1 : 0) | (upstream_open ? 2 : 0);
-        int32_t ready = oh_poll_pair((uint64_t)client + 1ULL, (uint64_t)upstream + 1ULL, 2000U, watch);
+        int32_t ready = oh_poll_pair((uint64_t)client + 1ULL, (uint64_t)upstream + 1ULL, 500U, watch);
         if (ready < 0) {
+            break;
+        }
+        if (oh_rotate_changed(state_path, has_init, init_sig)) {
             break;
         }
         if (ready == 0) {
@@ -512,18 +577,38 @@ static void oh_run_relay(oh_sock_t client, oh_sock_t upstream, uint32_t idle_ms)
     oh_close_raw(upstream);
 }
 
+static void oh_copy_state_path(char dst[OH_STATE_PATH_MAX], const uint8_t *ptr, size_t len) {
+    dst[0] = '\0';
+    if (ptr == NULL || len == 0 || len >= OH_STATE_PATH_MAX) {
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (ptr[i] == 0) {
+            return;
+        }
+    }
+    memcpy(dst, ptr, len);
+    dst[len] = '\0';
+}
+
 #ifdef _WIN32
 static volatile LONG oh_active_relays = 0;
 
 static DWORD WINAPI oh_relay_thread(LPVOID param) {
     struct oh_relay_args *a = (struct oh_relay_args *)param;
-    oh_run_relay(a->client, a->upstream, a->idle_ms);
+    oh_run_relay(a->client, a->upstream, a->idle_ms, a->state_path);
     HeapFree(GetProcessHeap(), 0, a);
     InterlockedDecrement(&oh_active_relays);
     return 0;
 }
 
-int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_t idle_ms) {
+int32_t oh_relay_async_watched(
+    uint64_t client_handle,
+    uint64_t upstream_handle,
+    uint32_t idle_ms,
+    const uint8_t *state_ptr,
+    size_t state_len
+) {
     if (client_handle == 0 || upstream_handle == 0) {
         return -1;
     }
@@ -539,6 +624,7 @@ int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_
     a->client = (oh_sock_t)(client_handle - 1ULL);
     a->upstream = (oh_sock_t)(upstream_handle - 1ULL);
     a->idle_ms = idle_ms;
+    oh_copy_state_path(a->state_path, state_ptr, state_len);
     HANDLE th = CreateThread(NULL, 0, oh_relay_thread, a, 0, NULL);
     if (th == NULL) {
         HeapFree(GetProcessHeap(), 0, a);
@@ -548,18 +634,28 @@ int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_
     CloseHandle(th);
     return 0;
 }
+
+int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_t idle_ms) {
+    return oh_relay_async_watched(client_handle, upstream_handle, idle_ms, NULL, 0);
+}
 #else
 static atomic_int oh_active_relays = 0;
 
 static void *oh_relay_thread(void *param) {
     struct oh_relay_args *a = (struct oh_relay_args *)param;
-    oh_run_relay(a->client, a->upstream, a->idle_ms);
+    oh_run_relay(a->client, a->upstream, a->idle_ms, a->state_path);
     free(a);
     atomic_fetch_sub(&oh_active_relays, 1);
     return NULL;
 }
 
-int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_t idle_ms) {
+int32_t oh_relay_async_watched(
+    uint64_t client_handle,
+    uint64_t upstream_handle,
+    uint32_t idle_ms,
+    const uint8_t *state_ptr,
+    size_t state_len
+) {
     if (client_handle == 0 || upstream_handle == 0) {
         return -1;
     }
@@ -575,6 +671,7 @@ int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_
     a->client = (oh_sock_t)(client_handle - 1ULL);
     a->upstream = (oh_sock_t)(upstream_handle - 1ULL);
     a->idle_ms = idle_ms;
+    oh_copy_state_path(a->state_path, state_ptr, state_len);
     pthread_t th;
     if (pthread_create(&th, NULL, oh_relay_thread, a) != 0) {
         free(a);
@@ -583,6 +680,10 @@ int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_
     }
     pthread_detach(th);
     return 0;
+}
+
+int32_t oh_relay_async(uint64_t client_handle, uint64_t upstream_handle, uint32_t idle_ms) {
+    return oh_relay_async_watched(client_handle, upstream_handle, idle_ms, NULL, 0);
 }
 #endif
 

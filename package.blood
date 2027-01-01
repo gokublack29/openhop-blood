@@ -16,6 +16,7 @@ Package {
             "oh_close",
             "oh_unix_seconds",
             "oh_relay_async",
+            "oh_relay_async_watched",
         ]
         common: Link {
             c_sources: ["ffi/net_shim.c"]
