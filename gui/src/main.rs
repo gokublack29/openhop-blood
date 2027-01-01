@@ -17,6 +17,8 @@ use rune::tok::{self, motion, type_};
 use rune::{App, AppHandle, AppSpec, Color, Cx, El, col, el, row, text};
 
 const WARP_PORT: u16 = 40000;
+const TOR_SOCKS_PORT: u16 = 9050;
+const TOR_CTRL_PORT: u16 = 9051;
 const PROXY_PORT: u16 = 41987;
 const IPC_PORT: u16 = 41993;
 const MAX_LOG_LINES: usize = 8;
@@ -41,6 +43,16 @@ impl Mode {
             Mode::Tor => "tor",
             Mode::Custom => "custom",
             Mode::Vpn => "vpn",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "warp" => Some(Mode::Warp),
+            "tor" => Some(Mode::Tor),
+            "custom" => Some(Mode::Custom),
+            "vpn" => Some(Mode::Vpn),
+            _ => None,
         }
     }
 
@@ -79,8 +91,19 @@ impl ProxyKind {
 #[derive(Clone, Copy, Default)]
 struct PortStatus {
     warp: bool,
+    tor_socks: bool,
+    tor_ctrl: bool,
     proxy: bool,
     ipc: bool,
+}
+
+#[derive(Clone, Default)]
+struct IpcSnapshot {
+    mode: Option<Mode>,
+    failed_hops: u64,
+    backoff_until: u64,
+    last_rotate_ok: Option<bool>,
+    last_rotate_detail: String,
 }
 
 struct Children {
@@ -109,12 +132,17 @@ impl Drop for Children {
 
 struct State {
     mode: Mode,
+    running_mode: Option<Mode>,
     custom_proxy: String,
     custom_type: ProxyKind,
     running: bool,
     rotating: bool,
     status: PortStatus,
+    failed_hops: u64,
+    backoff_until: u64,
+    last_rotate_ok: Option<bool>,
     rotation_note: String,
+    last_route: Option<String>,
     copied: bool,
     logs: VecDeque<String>,
     children: Arc<Mutex<Children>>,
@@ -127,12 +155,17 @@ impl Default for State {
         logs.push_back("Ready. Click Start services to launch proxy + IPC.".to_string());
         Self {
             mode: Mode::Warp,
+            running_mode: None,
             custom_proxy: "127.0.0.1:10808".to_string(),
             custom_type: ProxyKind::Socks5,
             running: false,
             rotating: false,
             status: PortStatus::default(),
+            failed_hops: 0,
+            backoff_until: 0,
+            last_rotate_ok: None,
             rotation_note: "No rotation yet".to_string(),
+            last_route: None,
             copied: false,
             logs,
             children: Arc::new(Mutex::new(Children {
@@ -253,6 +286,58 @@ fn json_string_field(body: &str, key: &str) -> Option<String> {
     Some(tail[..end].to_string())
 }
 
+fn json_u64_field(body: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let start = body.find(&needle)? + needle.len();
+    let tail = body[start..].trim_start();
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn json_bool_field(body: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = body.find(&needle)? + needle.len();
+    let tail = body[start..].trim_start();
+    if tail.starts_with("true") {
+        Some(true)
+    } else if tail.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_ipc_snapshot(body: &str) -> IpcSnapshot {
+    IpcSnapshot {
+        mode: json_string_field(body, "mode").and_then(|m| Mode::from_str(&m)),
+        failed_hops: json_u64_field(body, "failed_hops").unwrap_or(0),
+        backoff_until: json_u64_field(body, "backoff_until").unwrap_or(0),
+        last_rotate_ok: json_bool_field(body, "last_rotate_ok"),
+        last_rotate_detail: json_string_field(body, "last_rotate_detail").unwrap_or_default(),
+    }
+}
+
+fn format_backoff(backoff_until: u64, now_s: u64) -> Option<String> {
+    if backoff_until <= now_s {
+        return None;
+    }
+    let rem = backoff_until - now_s;
+    let mins = rem / 60;
+    let secs = rem % 60;
+    if mins > 0 {
+        Some(format!("{mins}m {secs:02}s"))
+    } else {
+        Some(format!("{secs}s"))
+    }
+}
+
 fn rotate_ip_now(s: &mut State) {
     if s.rotating {
         return;
@@ -276,10 +361,12 @@ fn rotate_ip_now(s: &mut State) {
                 Ok(body) => {
                     let detail = json_string_field(&body, "detail")
                         .unwrap_or_else(|| body.clone());
+                    st.last_rotate_ok = json_bool_field(&body, "ok");
                     st.rotation_note = detail.clone();
                     st.push_log(format!("[rotate] {detail}"));
                 }
                 Err(err) => {
+                    st.last_rotate_ok = Some(false);
                     st.rotation_note = err.clone();
                     st.push_log(format!("[rotate!] {err}"));
                 }
@@ -297,6 +384,8 @@ fn probe_port(port: u16) -> bool {
 fn probe_all() -> PortStatus {
     PortStatus {
         warp: probe_port(WARP_PORT),
+        tor_socks: probe_port(TOR_SOCKS_PORT),
+        tor_ctrl: probe_port(TOR_CTRL_PORT),
         proxy: probe_port(PROXY_PORT),
         ipc: probe_port(IPC_PORT),
     }
@@ -313,8 +402,16 @@ fn pipe_reader<R: std::io::Read + Send + 'static>(
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim().to_string();
             if !trimmed.is_empty() {
+                let route_line = if prefix == "proxy" && trimmed.contains("route ok CONNECT") {
+                    Some(trimmed.clone())
+                } else {
+                    None
+                };
                 let msg = format!("[{prefix}] {trimmed}");
                 handle.update(move |s, _| {
+                    if let Some(r) = route_line {
+                        s.last_route = Some(r);
+                    }
                     s.push_log(msg);
                 });
             }
@@ -409,6 +506,8 @@ fn start_services(s: &mut State) {
         guard.ipc = Some(ipc_child);
     }
     s.running = true;
+    s.running_mode = Some(s.mode);
+    s.last_route = None;
     s.copied = false;
     s.push_log(format!("Started proxy ({}) and IPC.", s.mode.as_str()));
     s.status = probe_all();
@@ -419,6 +518,8 @@ fn stop_services(s: &mut State) {
         guard.stop_all();
     }
     s.running = false;
+    s.running_mode = None;
+    s.last_route = None;
     s.push_log("Stopped proxy and IPC services.");
     s.status = probe_all();
 }
@@ -514,18 +615,27 @@ fn copy_proxy_url(s: &mut State) {
 fn start_status_poller(handle: AppHandle<State>) {
     std::thread::spawn(move || loop {
         let status = probe_all();
-        let detail = if status.ipc {
+        let snap = if status.ipc {
             ipc_http_request("GET", "/chat/state", "")
                 .ok()
-                .and_then(|body| json_string_field(&body, "last_rotate_detail"))
-                .filter(|d| !d.is_empty())
+                .map(|body| parse_ipc_snapshot(&body))
         } else {
             None
         };
         handle.update(move |s, _| {
             s.status = status;
-            if let Some(d) = detail {
-                s.rotation_note = d;
+            if let Some(info) = snap {
+                if info.mode.is_some() {
+                    s.running_mode = info.mode;
+                }
+                s.failed_hops = info.failed_hops;
+                s.backoff_until = info.backoff_until;
+                if info.last_rotate_ok.is_some() {
+                    s.last_rotate_ok = info.last_rotate_ok;
+                }
+                if !info.last_rotate_detail.is_empty() {
+                    s.rotation_note = info.last_rotate_detail;
+                }
             }
         });
         std::thread::sleep(Duration::from_secs(2));
@@ -534,6 +644,10 @@ fn start_status_poller(handle: AppHandle<State>) {
 
 fn green_color() -> Color {
     Color::srgb_u8(0x34, 0xd3, 0x99)
+}
+
+fn amber_color() -> Color {
+    Color::srgb_u8(0xfb, 0xbf, 0x24)
 }
 
 fn red_color() -> Color {
@@ -599,6 +713,16 @@ fn mode_pill(mode: Mode, selected: bool) -> El {
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut State| {
             s.mode = mode;
+            if let Some(active) = s.running_mode {
+                if active != mode {
+                    s.push_log(format!(
+                        "Selected {}. Active core is still {} - Stop then Start to apply.",
+                        mode.label(),
+                        active.label()
+                    ));
+                    return;
+                }
+            }
             s.push_log(format!("Selected mode: {}", mode.as_str()));
         })
         .child(text(mode.label()).font(type_::LABEL).color(fg))
@@ -630,25 +754,33 @@ fn proxy_kind_pill(kind: ProxyKind, selected: bool) -> El {
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(true);
-    let badge_bg = if s.running {
-        Color::srgba_u8(0x34, 0xd3, 0x99, 0x2a)
+    let mode_mismatch = s.running_mode.is_some_and(|m| m != s.mode);
+    let services_up = s.status.proxy && s.status.ipc;
+    let (badge_text, badge_bg, badge_fg) = if mode_mismatch {
+        let active = s.running_mode.unwrap().label();
+        (
+            format!("Restart ({active} -> {})", s.mode.label()),
+            Color::srgba_u8(0xfb, 0xbf, 0x24, 0x2a),
+            amber_color(),
+        )
+    } else if s.running || services_up {
+        let label = s
+            .running_mode
+            .map(|m| format!("Running: {}", m.label()))
+            .unwrap_or_else(|| "Running".to_string());
+        (
+            label,
+            Color::srgba_u8(0x34, 0xd3, 0x99, 0x2a),
+            green_color(),
+        )
     } else {
-        t.control_off
-    };
-    let badge_fg = if s.running {
-        green_color()
-    } else {
-        t.text_secondary
+        ("Stopped".to_string(), t.control_off, t.text_secondary)
     };
     let badge = el()
         .px(10.0).py(4.0)
         .radius(999.0)
         .fill(badge_bg)
-        .child(
-            text(if s.running { "Running" } else { "Stopped" })
-                .font(type_::SECTION)
-                .color(badge_fg),
-        );
+        .child(text(badge_text).font(type_::SECTION).color(badge_fg));
 
     let header = row()
         .w_full()
@@ -666,14 +798,27 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         )
         .child(badge);
 
+    let (upstream_title, upstream_addr, upstream_up) = match s.mode {
+        Mode::Tor => (
+            "Tor",
+            if s.status.tor_ctrl {
+                "127.0.0.1:9050 / 9051"
+            } else {
+                "127.0.0.1:9050 (ctrl off)"
+            },
+            s.status.tor_socks,
+        ),
+        _ => ("WARP", "127.0.0.1:40000", s.status.warp),
+    };
+
     let statuses = row()
         .w_full()
         .gap(10.0)
         .child(status_card(
-            "WARP",
-            "127.0.0.1:40000",
-            s.status.warp,
-            s.mode == Mode::Warp,
+            upstream_title,
+            upstream_addr,
+            upstream_up,
+            s.mode == Mode::Warp || s.mode == Mode::Tor,
         ))
         .child(status_card(
             "Proxy",
@@ -702,6 +847,30 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .border(1.0, t.card_border)
         .child(text("Egress mode").font(type_::LABEL).color(t.text_secondary))
         .child(mode_row);
+
+    if mode_mismatch {
+        let active = s.running_mode.unwrap().label();
+        config_card = config_card.child(
+            text(format!(
+                "Active core is {active}. Stop and Start to switch to {}.",
+                s.mode.label()
+            ))
+            .font(type_::SECTION)
+            .color(amber_color()),
+        );
+    } else if s.mode == Mode::Tor && !s.status.tor_socks {
+        config_card = config_card.child(
+            text("Tor is not running on 127.0.0.1:9050.")
+                .font(type_::SECTION)
+                .color(red_color()),
+        );
+    } else if s.mode == Mode::Warp && !s.status.warp {
+        config_card = config_card.child(
+            text("WARP is not running on 127.0.0.1:40000.")
+                .font(type_::SECTION)
+                .color(red_color()),
+        );
+    }
 
     if s.mode == Mode::Custom {
         let custom_row = row()
@@ -843,6 +1012,33 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(copy_btn)
         .child(refresh_btn);
 
+    let now_s = now_unix_s();
+    let backoff_text = format_backoff(s.backoff_until, now_s);
+    let rotate_color = if s.last_rotate_ok == Some(false) {
+        red_color()
+    } else if s.last_rotate_ok == Some(true) {
+        green_color()
+    } else {
+        t.text_secondary
+    };
+    let meta_line = if let Some(wait) = backoff_text {
+        format!("Backoff: {wait} left  |  Failed hops: {}", s.failed_hops)
+    } else if s.failed_hops > 0 {
+        format!("Failed hops: {}", s.failed_hops)
+    } else {
+        String::new()
+    };
+    let route_line = if let Some(r) = &s.last_route {
+        (r.clone(), green_color())
+    } else if s.running || services_up {
+        (
+            "No OpenCode traffic yet since start (restart OpenCode to route through proxy).".to_string(),
+            amber_color(),
+        )
+    } else {
+        (String::new(), t.text_secondary)
+    };
+
     let mut log_col = col()
         .w_full()
         .grow(1.0)
@@ -851,14 +1047,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .radius(10.0)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(text("Activity").font(type_::SECTION).color(t.text_secondary))
-                .child(text(&s.rotation_note).font(type_::MONO_CAPTION).color(t.text_secondary)),
-        );
+        .child(text("Status & Activity").font(type_::SECTION).color(t.text_secondary))
+        .child(text(&s.rotation_note).font(type_::MONO_CAPTION).color(rotate_color));
+    if !meta_line.is_empty() {
+        log_col = log_col.child(text(meta_line).font(type_::MONO_CAPTION).color(amber_color()));
+    }
+    if !route_line.0.is_empty() {
+        log_col = log_col.child(text(route_line.0).font(type_::MONO_CAPTION).color(route_line.1));
+    }
     for line in &s.logs {
         log_col = log_col.child(text(line).font(type_::MONO_CAPTION).color(t.text));
     }
@@ -881,8 +1077,11 @@ fn main() {
         scenes: &[
             ("running", |s| {
                 s.running = true;
+                s.running_mode = Some(Mode::Warp);
                 s.status = PortStatus {
                     warp: true,
+                    tor_socks: false,
+                    tor_ctrl: false,
                     proxy: true,
                     ipc: true,
                 };
@@ -894,6 +1093,8 @@ fn main() {
                 s.custom_type = ProxyKind::Http;
                 s.status = PortStatus {
                     warp: true,
+                    tor_socks: false,
+                    tor_ctrl: false,
                     proxy: false,
                     ipc: false,
                 };
@@ -956,5 +1157,36 @@ mod tests {
         rt.pointer_up(rx, ry);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.logs.back().unwrap().contains("Refreshed"));
+    }
+
+    #[test]
+    fn switching_mode_while_running_logs_restart_warning() {
+        let env = Env::new(true, 1.0);
+        let mut s = State::default();
+        s.running = true;
+        s.running_mode = Some(Mode::Warp);
+        let mut rt = Runtime::new(s, view, (560.0, 500.0), env);
+        rt.frame(0.0);
+
+        let (tx, ty) = rt.find("mode-tor").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.mode, Mode::Tor);
+        assert_eq!(rt.state.running_mode, Some(Mode::Warp));
+        assert!(rt.state.logs.back().unwrap().contains("Stop then Start"));
+    }
+
+    #[test]
+    fn parse_ipc_snapshot_reads_state_fields() {
+        let body = r#"{"mode":"tor","failed_hops":3,"backoff_until":2000,"last_rotate_ok":false,"last_rotate_detail":"warp pool reused burned /64"}"#;
+        let snap = parse_ipc_snapshot(body);
+        assert_eq!(snap.mode, Some(Mode::Tor));
+        assert_eq!(snap.failed_hops, 3);
+        assert_eq!(snap.backoff_until, 2000);
+        assert_eq!(snap.last_rotate_ok, Some(false));
+        assert_eq!(snap.last_rotate_detail, "warp pool reused burned /64");
+        assert_eq!(format_backoff(2090, 2000), Some("1m 30s".to_string()));
+        assert_eq!(format_backoff(1900, 2000), None);
     }
 }
