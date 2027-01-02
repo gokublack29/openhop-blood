@@ -1177,30 +1177,31 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .motion(motion::SNAPPY)
             .on_press(refresh_public_list)
             .child(text(refresh_label).font(type_::SECTION).color(t.text));
-        let custom_row = row()
+        let custom_row = col()
             .w_full()
-            .items_center()
-            .justify_between()
-            .gap(10.0)
-            .child(
-                col()
-                    .gap(2.0)
-                    .child(text("Custom upstream").font(type_::SECTION).color(t.text_secondary))
-                    .child(text(custom_hint).font(type_::MONO_CAPTION).color(t.text)),
-            )
+            .gap(6.0)
             .child(
                 row()
-                    .gap(6.0)
-                    .child(proxy_kind_pill(
-                        ProxyKind::Socks5,
-                        s.custom_type == ProxyKind::Socks5,
-                    ))
-                    .child(proxy_kind_pill(
-                        ProxyKind::Http,
-                        s.custom_type == ProxyKind::Http,
-                    ))
-                    .child(refresh_public_btn),
-            );
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(text("Custom upstream").font(type_::SECTION).color(t.text_secondary))
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .child(proxy_kind_pill(
+                                ProxyKind::Socks5,
+                                s.custom_type == ProxyKind::Socks5,
+                            ))
+                            .child(proxy_kind_pill(
+                                ProxyKind::Http,
+                                s.custom_type == ProxyKind::Http,
+                            ))
+                            .child(refresh_public_btn),
+                    ),
+            )
+            .child(text(custom_hint).font(type_::MONO_CAPTION).color(t.text));
         config_card = config_card.child(custom_row);
     }
 
