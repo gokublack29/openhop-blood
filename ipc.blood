@@ -183,7 +183,7 @@ priv fn perform_rotation(mut ctx: IpcContext, now_s: u64, reset_backoff: bool) -
     res
 }
 
-pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str needs { NetShim, std.sys.Process, std.sys.Fs } {
+pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str needs { NetShim, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let (head, body) = split_head_body(raw)
     let lines = head.lines()
     if lines.is_empty() {
@@ -302,7 +302,7 @@ pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str need
         return http_json_response(200, "OK", std.json.encode(res))
     }
     if method == "POST" && path == "/chat/custom/refresh" {
-        let found = refresh_public_proxies(60, 20)
+        let found = refresh_public_proxies(256, 20)
         if !found.is_empty() {
             ctx.cfg.custom_proxy = format_custom_pool(found)
             ctx.guard.custom_index = 0
@@ -402,7 +402,7 @@ priv fn maybe_sync_turbo(mut ctx: IpcContext, now_s: u64) needs { std.sys.Proces
     }
 }
 
-pub fn serve_ipc(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { NetError } {
+pub fn serve_ipc(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } fails { NetError } {
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
     let initial_guard = load_guard_state(state_path)
@@ -470,7 +470,7 @@ pub fn serve_ipc(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim,
 }
 
 test "ipc endpoints rotate custom pool, respect cooldown, and enforce csrf" {
-    provide { std.sys.MemFs, NetShim, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, NetShim, std.sys.SystemProcess, std.sys.SystemEnv } {
         let cfg = EgressConfig {
             mode: .Custom,
             warp_scope: .Isolated,

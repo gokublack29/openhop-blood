@@ -100,11 +100,72 @@ pub fn fetch_public_proxy_feed(url: str, default_scheme: str) -> Vec<str> needs 
     parse_public_proxy_list(raw, default_scheme)
 }
 
+pub const PROBE_BATCH_SIZE: u64 = 64
+pub const PROBE_TARGET_URL: str = "https://opencode.ai/"
+
+pub fn build_curl_probe_config(candidates: Vec<str>, out_path: str, null_dev: str) -> str {
+    let lines: Vec<str> = [
+        "parallel",
+        "parallel-max = 64",
+        "parallel-immediate",
+        "silent",
+    ]
+    let out_esc = out_path.replace("\\", "/")
+    for i in 0..candidates.len() {
+        if i > 0 {
+            lines.push("next")
+        }
+        lines.push("proxy = \"${candidates[i]}\"")
+        lines.push("url = \"${PROBE_TARGET_URL}\"")
+        lines.push("connect-timeout = 2")
+        lines.push("max-time = 4")
+        lines.push("noproxy = \"\"")
+        lines.push("output = \"${null_dev}\"")
+        lines.push("write-out = \"%output{>>${out_esc}}${candidates[i]} %{http_code}\\n\"")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn parse_probe_results(raw: str, target_live: u64) -> Vec<str> {
+    let live: Vec<str> = []
+    if target_live == 0 || raw.is_empty() {
+        return live
+    }
+    let seen: Map<str, bool> = Map.new()
+    for line in raw.lines() {
+        if live.len() >= target_live {
+            break
+        }
+        let clean = line.trim()
+        if clean.is_empty() {
+            continue
+        }
+        let parts = clean.split(" ")
+        if parts.len() < 2 {
+            continue
+        }
+        let proxy = parts[0].trim()
+        let code_s = parts[parts.len() - 1].trim()
+        if proxy.is_empty() || seen.lookup(proxy).is_some() {
+            continue
+        }
+        let status = std.num.parse_u64(code_s) catch {
+            std.Malformed => continue
+            std.Overflow => continue
+        }
+        if status >= 200 && status < 400 {
+            seen.insert(proxy.clone(), true)
+            live.push(proxy.clone())
+        }
+    }
+    live
+}
+
 pub fn probe_public_proxy(proxy_url: str) -> bool needs { std.sys.Process } {
     let args: Vec<str> = [
-        "-q", "-s", "--connect-timeout", "2", "-m", "3",
+        "-q", "-s", "--connect-timeout", "2", "-m", "4",
         "--noproxy", "", "-x", proxy_url.clone(), "-w", "\n%{http_code}",
-        "https://api64.ipify.org",
+        PROBE_TARGET_URL,
     ]
     let .Some(raw) = run_curl(args) else {
         return false
@@ -113,10 +174,59 @@ pub fn probe_public_proxy(proxy_url: str) -> bool needs { std.sys.Process } {
         return false
     }
     let reply = split_http_status(raw)
-    reply.status >= 200 && reply.status < 300
+    reply.status >= 200 && reply.status < 400
 }
 
-pub fn refresh_public_proxies(max_probe: u64, target_live: u64) -> Vec<str> needs { std.sys.Process } {
+priv fn read_probe_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError => return .None
+        std.Malformed => return .None
+    }
+    .Some(text)
+}
+
+priv fn remove_probe_file(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError => return false
+    }
+    true
+}
+
+pub fn probe_public_proxy_batch(candidates: Vec<str>, target_live: u64) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if candidates.is_empty() || target_live == 0 {
+        return []
+    }
+    let is_win = match std.sys.Env.var("OS") {
+        .Some(v) => v.contains("Windows")
+        .None => false
+    }
+    let temp_dir = match std.sys.Env.var("TEMP") {
+        .Some(v) => v
+        .None => match std.sys.Env.var("TMPDIR") {
+            .Some(t) => t
+            .None => "/tmp"
+        }
+    }
+    let null_dev = if is_win { "NUL" } else { "/dev/null" }
+    let sep = if is_win { "\\" } else { "/" }
+    let cfg_path = "${temp_dir}${sep}openhop-probe.cfg"
+    let out_path = "${temp_dir}${sep}openhop-probe.out"
+    let _ = remove_probe_file(out_path)
+    let cfg_text = build_curl_probe_config(candidates, out_path, null_dev)
+    std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(cfg_text)) catch {
+        std.sys.IoError => return []
+    }
+    let _ = run_curl(["-q", "-K", cfg_path.clone()])
+    let raw = match read_probe_file(out_path) {
+        .Some(text) => text
+        .None => ""
+    }
+    let _ = remove_probe_file(cfg_path)
+    let _ = remove_probe_file(out_path)
+    parse_probe_results(raw, target_live)
+}
+
+pub fn refresh_public_proxies(max_probe: u64, target_live: u64) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let live: Vec<str> = []
     if max_probe == 0 || target_live == 0 {
         return live
@@ -129,15 +239,28 @@ pub fn refresh_public_proxies(max_probe: u64, target_live: u64) -> Vec<str> need
         }
     }
     let candidates = dedupe_and_cap_proxies(all, MAX_PROXIES)
-    let probed: u64 = 0
-    for candidate in candidates {
-        if probed >= max_probe || live.len() >= target_live {
+    let seen_live: Map<str, bool> = Map.new()
+    let offset: u64 = 0
+    loop {
+        if offset >= candidates.len() || offset >= max_probe || live.len() >= target_live {
             break
         }
-        probed += 1
-        if probe_public_proxy(candidate) {
-            live.push(candidate.clone())
+        let batch: Vec<str> = []
+        let limit = offset + PROBE_BATCH_SIZE
+        let end = if limit > candidates.len() { candidates.len() } else { limit }
+        let capped_end = if end > max_probe { max_probe } else { end }
+        for idx in offset..capped_end {
+            batch.push(candidates[idx].clone())
         }
+        let need = target_live - live.len()
+        let found = probe_public_proxy_batch(batch, need)
+        for item in found {
+            if seen_live.lookup(item).is_none() && live.len() < target_live {
+                seen_live.insert(item.clone(), true)
+                live.push(item.clone())
+            }
+        }
+        offset = capped_end
     }
     live
 }
@@ -858,6 +981,23 @@ test "tor exit check rejects burned local and turbo prefixes" {
     assert !is_tor_exit_burned(s, "", now_s)
     mark_burned(mut s, "198.51.100.99", now_s)
     assert is_tor_exit_burned(s, "198.51.100.99", now_s)
+}
+
+test "build_curl_probe_config emits parallel opencode batch" {
+    let cfg = build_curl_probe_config(["socks5://1.2.3.4:1080", "http://5.6.7.8:8080"], "C:\\temp\\out.txt", "NUL")
+    assert cfg.contains("parallel-max = 64")
+    assert cfg.contains("https://opencode.ai/")
+    assert cfg.contains("C:/temp/out.txt")
+    assert cfg.contains("\nnext\n")
+}
+
+test "parse_probe_results accepts 2xx 3xx and rejects 000 429 5xx" {
+    let raw = "socks5://1.1.1.1:1080 000\nsocks5://2.2.2.2:1080 429\nsocks5://3.3.3.3:1080 200\nhttp://4.4.4.4:8080 301\nhttp://5.5.5.5:8080 500\nsocks5://3.3.3.3:1080 200\nhttp://6.6.6.6:8080 302\n"
+    let found = parse_probe_results(raw, 2)
+    assert found.len() == 2
+    assert found[0] == "socks5://3.3.3.3:1080"
+    assert found[1] == "http://4.4.4.4:8080"
+    assert parse_probe_results(raw, 0).is_empty()
 }
 
 test "parse_public_proxy_list normalizes valid entries and filters junk" {
