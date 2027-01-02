@@ -116,14 +116,22 @@ priv fn strip_query(path: str) -> str {
     path.clone()
 }
 
+priv fn read_log_existing(log_path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(log_path) catch {
+        std.sys.IoError => return .None
+        std.Malformed => return .None
+    }
+    .Some(text)
+}
+
 priv fn append_log(state_path: str, now_s: u64, msg: str) needs { std.sys.Fs } {
     if state_path.is_empty() {
         return
     }
     let log_path = "${state_path}.log"
-    let existing = std.sys.Fs.read_text(log_path) catch {
-        std.sys.IoError => ""
-        std.Malformed => ""
+    let existing = match read_log_existing(log_path) {
+        .Some(text) => text
+        .None => ""
     }
     let trimmed = if existing.len() > 262144 {
         existing[(existing.len() - 131072)..existing.len()].clone()
@@ -239,6 +247,9 @@ pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str need
         }
         set_turbo_enabled(mut ctx.guard, req.enabled)
         prune_turbo(mut ctx.guard, now_s)
+        save_guard_if_dirty(ctx.state_path, mut ctx.guard) catch {
+            std.sys.IoError => return http_json_response(500, "Internal Error", "{\"error\":\"state save failed\"}")
+        }
         let resp = TurboToggleResp {
             ok: true,
             turbo_enabled: ctx.guard.turbo_enabled,
@@ -348,12 +359,23 @@ priv fn recv_ipc_request(sock: Socket, timeout_ms: u64) -> str needs { NetShim }
     "${head}\r\n\r\n${full_body}"
 }
 
+priv fn maybe_sync_turbo(mut ctx: IpcContext, now_s: u64) needs { std.sys.Process, std.sys.Fs } {
+    if !should_turbo_sync(ctx.guard, ctx.cfg.mode, now_s, false) {
+        return
+    }
+    let _ = sync_turbo_list(ctx.cfg, mut ctx.guard, now_s, 9050)
+    save_guard_if_dirty(ctx.state_path, mut ctx.guard) catch {
+        std.sys.IoError => return
+    }
+}
+
 pub fn serve_ipc(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { NetError } {
     let listener = net_listen_loopback(port)?
     defer net_close(listener)
     let initial_guard = load_guard_state(state_path)
     sync_mode(mut initial_guard, cfg.mode)
     let ctx = new_ipc_context(cfg, state_path, initial_guard)
+    maybe_sync_turbo(mut ctx, net_unix_seconds())
     std.sys.Stdio.write_out("openhop-blood ipc listening on 127.0.0.1:${port} mode=${mode_name(cfg.mode)}\n") catch {
         std.sys.IoError => return
     }
@@ -409,6 +431,7 @@ pub fn serve_ipc(port: u64, cfg: EgressConfig, state_path: str) needs { NetShim,
             NetError.Timeout => { net_close(client); continue(0) }
         }
         net_close(client)
+        maybe_sync_turbo(mut ctx, now_s)
         continue(0)
     }
 }
