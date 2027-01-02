@@ -63,10 +63,10 @@ pub fn turbo_proxy_args(cfg: EgressConfig, tor_port: u64) -> Option<Vec<str>> {
     match cfg.mode {
         .Warp => match cfg.warp_scope {
             .Isolated => .Some(["--noproxy", "", "--socks5-hostname", "127.0.0.1:40000"])
-            .Tun => .Some(["--noproxy", "*"])
+            .Tun => .None
         }
         .Tor => .Some(["--noproxy", "", "--socks5-hostname", "127.0.0.1:${tor_port}"])
-        .Vpn => .Some(["--noproxy", "*"])
+        .Vpn => .None
         .Custom => .None
     }
 }
@@ -184,12 +184,36 @@ priv fn run_curl_with(bin: str, args: Vec<str>) -> str needs { std.sys.Process }
     text
 }
 
-priv fn run_curl(args: Vec<str>) -> str needs { std.sys.Process } {
-    run_curl_with("curl", args) catch {
-        std.sys.IoError => run_curl_with("curl.exe", args) catch {
-            std.sys.IoError => ""
+priv fn run_curl(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let first = run_curl_with("curl", args) catch {
+        std.sys.IoError => {
+            let second = run_curl_with("curl.exe", args) catch {
+                std.sys.IoError => return .None
+            }
+            return .Some(second)
         }
     }
+    .Some(first)
+}
+
+priv fn exec_turbo_request(args: Vec<str>, mut guard: GuardState, now_s: u64) -> bool needs { std.sys.Process } {
+    let .Some(raw) = run_curl(args) else {
+        note_turbo_http_result(mut guard, 0, now_s)
+        return false
+    }
+    if raw.is_empty() {
+        note_turbo_http_result(mut guard, 0, now_s)
+        return false
+    }
+    let reply = split_http_status(raw)
+    note_turbo_http_result(mut guard, reply.status, now_s)
+    if reply.status != 200 {
+        return false
+    }
+    let hashes = parse_turbo_response_hashes(reply.body)
+    guard.turbo_next_cursor = parse_turbo_next_cursor(reply.body, guard.turbo_next_cursor)
+    merge_turbo_entries(mut guard, hashes, turbo_expiry_for_day(now_s), now_s)
+    true
 }
 
 pub fn sync_turbo_list(cfg: EgressConfig, mut guard: GuardState, now_s: u64, tor_port: u64) -> bool needs { std.sys.Process } {
@@ -204,20 +228,7 @@ pub fn sync_turbo_list(cfg: EgressConfig, mut guard: GuardState, now_s: u64, tor
         args.push(pa.clone())
     }
     args.push("${TURBO_URL}/api/turbo/list?since=${guard.turbo_next_cursor}")
-    let raw = run_curl(args)
-    if raw.is_empty() {
-        note_turbo_http_result(mut guard, 0, now_s)
-        return false
-    }
-    let reply = split_http_status(raw)
-    note_turbo_http_result(mut guard, reply.status, now_s)
-    if reply.status != 200 {
-        return false
-    }
-    let hashes = parse_turbo_response_hashes(reply.body)
-    guard.turbo_next_cursor = parse_turbo_next_cursor(reply.body, guard.turbo_next_cursor)
-    merge_turbo_entries(mut guard, hashes, turbo_expiry_for_day(now_s), now_s)
-    true
+    exec_turbo_request(args, mut guard, now_s)
 }
 
 pub fn report_turbo_hit(cfg: EgressConfig, mut guard: GuardState, exit_ip: str, now_s: u64, tor_port: u64) -> bool needs { std.sys.Process } {
@@ -253,20 +264,7 @@ pub fn report_turbo_hit(cfg: EgressConfig, mut guard: GuardState, exit_ip: str, 
         args.push(pa.clone())
     }
     args.push("${TURBO_URL}/api/turbo/hit")
-    let raw = run_curl(args)
-    if raw.is_empty() {
-        note_turbo_http_result(mut guard, 0, now_s)
-        return false
-    }
-    let reply = split_http_status(raw)
-    note_turbo_http_result(mut guard, reply.status, now_s)
-    if reply.status != 200 {
-        return false
-    }
-    let hashes = parse_turbo_response_hashes(reply.body)
-    guard.turbo_next_cursor = parse_turbo_next_cursor(reply.body, guard.turbo_next_cursor)
-    merge_turbo_entries(mut guard, hashes, turbo_expiry_for_day(now_s), now_s)
-    true
+    exec_turbo_request(args, mut guard, now_s)
 }
 
 pub fn should_auto_rotate(now_s: u64, last_rotate_s: u64, cooldown_s: u64, backoff_until: u64) -> bool {
@@ -350,13 +348,13 @@ priv fn run_warp_cmd(sub: str) -> bool needs { std.sys.Process } {
     true
 }
 
-pub fn rotate_warp(custom_index: u64, mut guard: GuardState, now_s: u64) -> RotationResult needs { std.sys.Process } {
+pub fn rotate_warp(cfg: EgressConfig, custom_index: u64, mut guard: GuardState, now_s: u64) -> RotationResult needs { std.sys.Process } {
     prune_burned(mut guard, now_s)
     let old_ip = probe_warp_ip()
     if !old_ip.is_empty() {
         mark_burned(mut guard, ipv6_prefix_64(old_ip), now_s)
         if guard.turbo_enabled {
-            let _ = report_turbo_hit(default_config(), mut guard, old_ip, now_s, 9050)
+            let _ = report_turbo_hit(cfg, mut guard, old_ip, now_s, 9050)
         }
     }
     let keys_ok = run_warp_cmd("tunnel rotate-keys")
@@ -525,7 +523,7 @@ pub fn rotate_custom(custom_proxy: str, current_index: u64) -> RotationResult {
 pub fn rotate_egress(cfg: EgressConfig, mut guard: GuardState, now_s: u64) -> RotationResult needs { NetShim, std.sys.Process } {
     let custom_index = guard.custom_index
     match cfg.mode {
-        .Warp => rotate_warp(custom_index, mut guard, now_s)
+        .Warp => rotate_warp(cfg, custom_index, mut guard, now_s)
         .Tor => rotate_tor(9051, custom_index)
         .Custom => rotate_custom(cfg.custom_proxy, custom_index)
         .Vpn => RotationResult {
@@ -588,8 +586,15 @@ test "turbo excludes custom mode" {
         custom_type: "socks5",
         vpn_id: .None,
     }
-    let .Some(t_args) = turbo_proxy_args(tun_cfg, 9050) else { assert false }
-    assert t_args.contains("--noproxy") && t_args.contains("*")
+    assert turbo_proxy_args(tun_cfg, 9050).is_none()
+    let vpn_cfg = EgressConfig {
+        mode: .Vpn,
+        warp_scope: .Isolated,
+        custom_proxy: "127.0.0.1:10808",
+        custom_type: "socks5",
+        vpn_id: .None,
+    }
+    assert turbo_proxy_args(vpn_cfg, 9050).is_none()
     let tor_cfg = EgressConfig {
         mode: .Tor,
         warp_scope: .Isolated,
