@@ -42,6 +42,18 @@ pub struct OkResp {
     pub ok: bool,
 }
 
+@derive(Copy, std.Eq, std.Json)
+pub struct TurboToggleReq {
+    pub enabled: bool,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct TurboToggleResp {
+    pub ok: bool,
+    pub turbo_enabled: bool,
+    pub turbo_entries: u64,
+}
+
 @derive(std.Eq, std.Json)
 pub struct StateResp {
     pub holds: Map<str, HoldEntry>,
@@ -54,6 +66,8 @@ pub struct StateResp {
     pub last_rotate_s: u64,
     pub last_rotate_ok: bool,
     pub last_rotate_detail: str,
+    pub turbo_enabled: bool,
+    pub turbo_entries: u64,
 }
 
 @derive(std.Eq)
@@ -202,6 +216,7 @@ pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str need
         return http_json_response(200, "OK", std.json.encode(OkResp { ok: true }))
     }
     if method == "GET" && path == "/chat/state" {
+        prune_turbo(mut ctx.guard, now_s)
         let snap = StateResp {
             holds: ctx.bridge.holds.clone(),
             go_at: ctx.bridge.go_at.clone(),
@@ -213,8 +228,23 @@ pub fn handle_ipc_request(raw: str, mut ctx: IpcContext, now_s: u64) -> str need
             last_rotate_s: ctx.guard.last_rotate_s,
             last_rotate_ok: ctx.guard.last_rotate_ok,
             last_rotate_detail: ctx.guard.last_rotate_detail.clone(),
+            turbo_enabled: ctx.guard.turbo_enabled,
+            turbo_entries: ctx.guard.turbo_entries.len(),
         }
         return http_json_response(200, "OK", std.json.encode(snap))
+    }
+    if method == "POST" && path == "/chat/turbo" {
+        let req = std.json.decode<TurboToggleReq>(body) catch {
+            std.json.Bad => return http_json_response(400, "Bad Request", "{\"error\":\"bad json\"}")
+        }
+        set_turbo_enabled(mut ctx.guard, req.enabled)
+        prune_turbo(mut ctx.guard, now_s)
+        let resp = TurboToggleResp {
+            ok: true,
+            turbo_enabled: ctx.guard.turbo_enabled,
+            turbo_entries: ctx.guard.turbo_entries.len(),
+        }
+        return http_json_response(200, "OK", std.json.encode(resp))
     }
     if method == "POST" && path == "/chat/wait" {
         let req = std.json.decode<WaitReq>(body) catch {
@@ -408,7 +438,21 @@ test "ipc endpoints rotate custom pool, respect cooldown, and enforce csrf" {
         let r5 = handle_ipc_request("GET /nope HTTP/1.1\r\n\r\n", mut ctx, 107)
         assert r5.starts_with("HTTP/1.1 404 Not Found")
         let qs = handle_ipc_request("GET /chat/state?v=2.6.0 HTTP/1.1\r\n\r\n", mut ctx, 108)
-        assert qs.starts_with("HTTP/1.1 200 OK") && qs.contains("\"mode\":\"custom\"")
+        assert qs.starts_with("HTTP/1.1 200 OK") && qs.contains("\"mode\":\"custom\"") && qs.contains("\"turbo_enabled\":false") && qs.contains("\"turbo_entries\":0")
+        let t_csrf = handle_ipc_request("POST /chat/turbo HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n\r\n{\"enabled\":true}", mut ctx, 108)
+        assert t_csrf.starts_with("HTTP/1.1 403 Forbidden")
+        let t_ct = handle_ipc_request("POST /chat/turbo HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n{\"enabled\":true}", mut ctx, 108)
+        assert t_ct.starts_with("HTTP/1.1 415 Unsupported Media Type")
+        let t_bad = handle_ipc_request("POST /chat/turbo HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{bad", mut ctx, 108)
+        assert t_bad.starts_with("HTTP/1.1 400 Bad Request")
+        let t_on = handle_ipc_request("POST /chat/turbo HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"enabled\":true}", mut ctx, 108)
+        assert t_on.starts_with("HTTP/1.1 200 OK") && t_on.contains("\"ok\":true") && t_on.contains("\"turbo_enabled\":true") && t_on.contains("\"turbo_entries\":0")
+        let qs_on = handle_ipc_request("GET /chat/state HTTP/1.1\r\n\r\n", mut ctx, 108)
+        assert qs_on.starts_with("HTTP/1.1 200 OK") && qs_on.contains("\"turbo_enabled\":true") && qs_on.contains("\"turbo_entries\":0")
+        let t_off = handle_ipc_request("POST /chat/turbo HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"enabled\":false}", mut ctx, 108)
+        assert t_off.starts_with("HTTP/1.1 200 OK") && t_off.contains("\"ok\":true") && t_off.contains("\"turbo_enabled\":false") && t_off.contains("\"turbo_entries\":0")
+        let qs_off = handle_ipc_request("GET /chat/state HTTP/1.1\r\n\r\n", mut ctx, 108)
+        assert qs_off.starts_with("HTTP/1.1 200 OK") && qs_off.contains("\"turbo_enabled\":false")
         let tok = handle_ipc_request("POST /chat/wait HTTP/1.0\r\nX-Openhop-Token: abc\r\n\r\n{\"session\":\"ses_tok12345\",\"attempt\":1}", mut ctx, 109)
         assert tok.starts_with("HTTP/1.1 200 OK") && tok.contains("\"do\":\"wait\"")
     }
