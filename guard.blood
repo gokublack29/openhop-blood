@@ -6,6 +6,8 @@ pub const FAILED_HOPS_MAX: u64 = 8
 pub const TOR_AUTO_TRIES: u64 = 5
 pub const WALL_WINDOW_SECONDS: u64 = 300
 pub const BURNED_TTL_SECONDS: u64 = 86400
+pub const RESET_AFTER_MIDNIGHT: u64 = 3900
+pub const TURBO_SALT_PREFIX: str = "openhop-turbo:"
 
 pub fn backoff_seconds(failures: u64) -> u64 {
     if failures == 0 {
@@ -28,6 +30,14 @@ pub struct GuardState {
     pub last_rotate_ok: bool = false,
     pub last_rotate_detail: str = "",
     pub burned_prefixes: Map<str, u64> = Map.new(),
+    pub turbo_enabled: bool = false,
+    pub turbo_entries: Map<str, u64> = Map.new(),
+    pub turbo_next_cursor: u64 = 0,
+    pub turbo_last_sync_s: u64 = 0,
+    pub turbo_last_ask_s: u64 = 0,
+    pub turbo_backoff_until: u64 = 0,
+    pub turbo_fails: u64 = 0,
+    pub turbo_inst: str = "",
     pub dirty: bool = false,
 }
 
@@ -52,6 +62,14 @@ pub fn new_guard_state() -> GuardState {
         last_rotate_ok: false,
         last_rotate_detail: "",
         burned_prefixes: Map.new(),
+        turbo_enabled: false,
+        turbo_entries: Map.new(),
+        turbo_next_cursor: 0,
+        turbo_last_sync_s: 0,
+        turbo_last_ask_s: 0,
+        turbo_backoff_until: 0,
+        turbo_fails: 0,
+        turbo_inst: "",
         dirty: false,
     }
 }
@@ -90,6 +108,241 @@ pub fn is_burned(state: GuardState, prefix: str, now_s: u64) -> bool {
         return now_s >= ts && now_s - ts < BURNED_TTL_SECONDS
     }
     false
+}
+
+pub fn utc_day_string(now_s: u64) -> str {
+    let raw_days = (now_s / 86400).to_i64()
+    let days = if raw_days < std.time.CIVIL_MIN_DAY {
+        std.time.CIVIL_MIN_DAY
+    } else if raw_days > std.time.CIVIL_MAX_DAY {
+        std.time.CIVIL_MAX_DAY
+    } else {
+        raw_days
+    }
+    std.time.format_date(std.time.civil_from_days(days))
+}
+
+pub fn turbo_expiry_for_day(day_s: u64) -> u64 {
+    ((day_s / 86400) + 1) * 86400 + RESET_AFTER_MIDNIGHT
+}
+
+priv fn strip_leading_zeros(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) != 48u8 {
+            return s[i..s.len()].clone()
+        }
+    }
+    "0"
+}
+
+priv fn is_valid_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for i in 0..4 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3 {
+            return false
+        }
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+        }
+        let n = std.num.parse_u64(p) catch {
+            std.Malformed => return false
+            std.Overflow => return false
+        }
+        if n > 255 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_hextet(s: str) -> bool {
+    if s.is_empty() || s.len() > 4 {
+        return false
+    }
+    std.enc.is_lower_hex(s)
+}
+
+priv fn split_ipv6_side(s: str) -> Vec<str> {
+    if s.is_empty() {
+        return Vec.new()
+    }
+    s.split(":")
+}
+
+priv fn expand_ipv6_groups(raw: str) -> Vec<str> {
+    let halves = raw.split("::")
+    if halves.len() > 2 {
+        return Vec.new()
+    }
+    let out: Vec<str> = Vec.new()
+    if halves.len() == 2 {
+        let left = split_ipv6_side(halves[0])
+        let right = split_ipv6_side(halves[1])
+        let has_v4 = right.len() > 0 && right[right.len() - 1].contains(".")
+        let target_groups: u64 = if has_v4 { 7 } else { 8 }
+        if left.len() + right.len() >= target_groups {
+            return Vec.new()
+        }
+        let zeros = target_groups - left.len() - right.len()
+        for i in 0..left.len() {
+            out.push(left[i].clone())
+        }
+        for _ in 0..zeros {
+            out.push("0")
+        }
+        for i in 0..right.len() {
+            out.push(right[i].clone())
+        }
+        return out
+    }
+    let parts = split_ipv6_side(raw)
+    let has_v4 = parts.len() > 0 && parts[parts.len() - 1].contains(".")
+    let expected: u64 = if has_v4 { 7 } else { 8 }
+    if parts.len() != expected {
+        return Vec.new()
+    }
+    for i in 0..parts.len() {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+pub fn canon_prefix(ip: str) -> str {
+    let cleaned = ascii_lower(ip.trim().replace("[", "").replace("]", ""))
+    if cleaned.is_empty() {
+        return ""
+    }
+    let slash_idx = cleaned.find("/") catch { std.NotFound => cleaned.len() }
+    let base = cleaned[0..slash_idx].trim()
+    if base.is_empty() {
+        return ""
+    }
+    if !base.contains(":") {
+        if is_valid_ipv4(base) {
+            return base.clone()
+        }
+        return ""
+    }
+    let groups = expand_ipv6_groups(base)
+    if groups.is_empty() {
+        return ""
+    }
+    if groups.len() == 7 {
+        let v4 = groups[6]
+        if !is_valid_ipv4(v4) {
+            return ""
+        }
+        for i in 0..6 {
+            if !is_valid_hextet(groups[i]) {
+                return ""
+            }
+        }
+        let mapped = true
+        for i in 0..5 {
+            if strip_leading_zeros(groups[i]) != "0" {
+                mapped = false
+            }
+        }
+        if mapped && strip_leading_zeros(groups[5]) == "ffff" {
+            return v4.clone()
+        }
+        return ""
+    }
+    for i in 0..8 {
+        if !is_valid_hextet(groups[i]) {
+            return ""
+        }
+    }
+    let first4: Vec<str> = Vec.with_capacity(4)
+    for i in 0..4 {
+        first4.push(strip_leading_zeros(groups[i]))
+    }
+    "${std.text.join(first4, ":")}::/64"
+}
+
+pub fn turbo_hash(day: str, ip: str) -> str {
+    let prefix = canon_prefix(ip)
+    if prefix.is_empty() {
+        return ""
+    }
+    let input = "${TURBO_SALT_PREFIX}${day}:${prefix}"
+    let digest = std.crypto.sha256(std.bytes.of_str(input))
+    let hex = std.enc.hex_32(digest)
+    hex[0..16].clone()
+}
+
+pub fn turbo_hash_at(ip: str, now_s: u64) -> str {
+    turbo_hash(utc_day_string(now_s), ip)
+}
+
+pub fn prune_turbo(mut state: GuardState, now_s: u64) {
+    let keep: Map<str, u64> = Map.new()
+    let removed = false
+    for k in state.turbo_entries.keys() {
+        if state.turbo_entries.lookup(k) is .Some(exp) {
+            if exp > now_s {
+                keep.insert(k.clone(), exp)
+            } else {
+                removed = true
+            }
+        }
+    }
+    if removed {
+        state.turbo_entries = keep
+        state.dirty = true
+    }
+}
+
+pub fn merge_turbo_entries(mut state: GuardState, hashes: Vec<str>, exp_s: u64, now_s: u64) {
+    if exp_s <= now_s {
+        return
+    }
+    let changed = false
+    for i in 0..hashes.len() {
+        let h = ascii_lower(hashes[i].trim())
+        if h.len() == 16 && std.enc.is_lower_hex(h) {
+            let update = match state.turbo_entries.lookup(h) {
+                .Some(prev) => exp_s > prev
+                .None => true
+            }
+            if update {
+                state.turbo_entries.insert(h, exp_s)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        state.dirty = true
+    }
+}
+
+pub fn is_turbo_burned(state: GuardState, prefix: str, now_s: u64) -> bool {
+    let h = turbo_hash_at(prefix, now_s)
+    if h.is_empty() {
+        return false
+    }
+    if state.turbo_entries.lookup(h) is .Some(exp) {
+        return exp > now_s
+    }
+    false
+}
+
+pub fn is_exit_burned(state: GuardState, prefix: str, now_s: u64) -> bool {
+    is_burned(state, prefix, now_s) || (state.turbo_enabled && is_turbo_burned(state, prefix, now_s))
+}
+
+pub fn set_turbo_enabled(mut state: GuardState, enabled: bool) {
+    if state.turbo_enabled != enabled {
+        state.turbo_enabled = enabled
+        state.dirty = true
+    }
 }
 
 pub fn load_guard_state(path: str) -> GuardState needs { std.sys.Fs } {
@@ -177,4 +430,58 @@ test "guard tracks burned /64 prefixes with 24h expiry" {
     assert !is_burned(s, "2a09:bac5:3fdc:11cd", 1000 + BURNED_TTL_SECONDS)
     prune_burned(mut s, 1000 + BURNED_TTL_SECONDS)
     assert s.burned_prefixes.is_empty()
+}
+
+test "turbo canonicalizes ipv4 and ipv6 /64 and hashes deterministically" {
+    assert canon_prefix(" 203.0.113.5 ") == "203.0.113.5"
+    assert canon_prefix("203.0.113.5/32") == "203.0.113.5"
+    assert canon_prefix("::ffff:1.2.3.4") == "1.2.3.4"
+    assert canon_prefix("0:0:0:0:0:ffff:1.2.3.4") == "1.2.3.4"
+    assert canon_prefix("2606:4700:0001::abcd") == "2606:4700:1:0::/64"
+    assert canon_prefix("2606:4700:1:0:beef::1") == "2606:4700:1:0::/64"
+    assert canon_prefix("[2606:4700:0001::abcd]/64") == "2606:4700:1:0::/64"
+    assert canon_prefix("") == ""
+    assert canon_prefix("not-an-ip") == ""
+    let h1 = turbo_hash("2026-01-01", "2606:4700:0001::abcd")
+    let h2 = turbo_hash("2026-01-01", "2606:4700:1:0:beef::1")
+    let hv4 = turbo_hash("2026-01-01", "203.0.113.5")
+    assert h1.len() == 16 && std.enc.is_lower_hex(h1)
+    assert h1 == h2
+    assert hv4.len() == 16 && std.enc.is_lower_hex(hv4)
+    assert h1 != hv4
+    assert turbo_hash("2026-01-01", "") == ""
+}
+
+test "turbo utc day string and rollover expiry" {
+    let day_s: u64 = 1767225600
+    assert utc_day_string(day_s) == "2026-01-01"
+    let exp = turbo_expiry_for_day(day_s + 42)
+    assert exp == day_s + 86400 + RESET_AFTER_MIDNIGHT
+    assert RESET_AFTER_MIDNIGHT == 3900
+    assert turbo_hash_at("203.0.113.5", day_s) == turbo_hash("2026-01-01", "203.0.113.5")
+}
+
+test "turbo merge is non-destructive and exit check respects flag" {
+    let s = new_guard_state()
+    let now_s: u64 = 1767225600
+    mark_burned(mut s, "198.51.100.1", now_s)
+    let h = turbo_hash_at("203.0.113.5", now_s)
+    let exp = turbo_expiry_for_day(now_s)
+    let bad: Vec<str> = ["short", "zzzzzzzzzzzzzzzz"]
+    merge_turbo_entries(mut s, bad, exp, now_s)
+    assert s.turbo_entries.is_empty()
+    let valid: Vec<str> = [h.clone()]
+    merge_turbo_entries(mut s, valid, now_s, now_s)
+    assert s.turbo_entries.is_empty()
+    merge_turbo_entries(mut s, valid, exp, now_s)
+    assert s.turbo_entries.len() == 1
+    assert is_burned(s, "198.51.100.1", now_s)
+    assert !is_exit_burned(s, "203.0.113.5", now_s)
+    set_turbo_enabled(mut s, true)
+    assert s.turbo_enabled
+    assert is_exit_burned(s, "203.0.113.5", now_s)
+    assert !is_turbo_burned(s, "203.0.113.5", exp)
+    prune_turbo(mut s, exp)
+    assert s.turbo_entries.is_empty()
+    assert is_burned(s, "198.51.100.1", now_s)
 }
