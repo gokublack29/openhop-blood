@@ -114,6 +114,8 @@ struct IpcSnapshot {
     backoff_until: u64,
     last_rotate_ok: Option<bool>,
     last_rotate_detail: String,
+    turbo_enabled: bool,
+    turbo_entries: u64,
 }
 
 struct Children {
@@ -153,6 +155,8 @@ struct State {
     custom_type: ProxyKind,
     running: bool,
     rotating: bool,
+    turbo_enabled: bool,
+    turbo_entries: u64,
     status: PortStatus,
     failed_hops: u64,
     backoff_until: u64,
@@ -177,6 +181,8 @@ impl Default for State {
             custom_type: ProxyKind::Socks5,
             running: false,
             rotating: false,
+            turbo_enabled: false,
+            turbo_entries: 0,
             status: PortStatus::default(),
             failed_hops: 0,
             backoff_until: 0,
@@ -339,6 +345,8 @@ fn parse_ipc_snapshot(body: &str) -> IpcSnapshot {
         backoff_until: json_u64_field(body, "backoff_until").unwrap_or(0),
         last_rotate_ok: json_bool_field(body, "last_rotate_ok"),
         last_rotate_detail: json_string_field(body, "last_rotate_detail").unwrap_or_default(),
+        turbo_enabled: json_bool_field(body, "turbo_enabled").unwrap_or(false),
+        turbo_entries: json_u64_field(body, "turbo_entries").unwrap_or(0),
     }
 }
 
@@ -387,6 +395,40 @@ fn rotate_ip_now(s: &mut State) {
                     st.last_rotate_ok = Some(false);
                     st.rotation_note = err.clone();
                     st.push_log(format!("[rotate!] {err}"));
+                }
+            }
+            st.status = probe_all();
+        });
+    });
+}
+
+fn toggle_turbo(s: &mut State) {
+    if !s.status.ipc {
+        s.push_log("Start services before toggling turbo.");
+        return;
+    }
+    let next = !s.turbo_enabled;
+    let Some(handle) = s.handle.clone() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let payload = format!("{{\"enabled\":{next}}}");
+        let result = ipc_http_request("POST", "/chat/turbo", &payload);
+        handle.update(move |st, _| {
+            match result {
+                Ok(body) => {
+                    let enabled = json_bool_field(&body, "turbo_enabled").unwrap_or(next);
+                    let entries = json_u64_field(&body, "turbo_entries").unwrap_or(st.turbo_entries);
+                    st.turbo_enabled = enabled;
+                    st.turbo_entries = entries;
+                    if enabled {
+                        st.push_log(format!("[turbo] on ({entries})"));
+                    } else {
+                        st.push_log("[turbo] off");
+                    }
+                }
+                Err(err) => {
+                    st.push_log(format!("[turbo!] {err}"));
                 }
             }
             st.status = probe_all();
@@ -787,6 +829,8 @@ fn start_status_poller(handle: AppHandle<State>) {
                 if !info.last_rotate_detail.is_empty() {
                     s.rotation_note = info.last_rotate_detail;
                 }
+                s.turbo_enabled = info.turbo_enabled;
+                s.turbo_entries = info.turbo_entries;
             }
         });
         std::thread::sleep(Duration::from_secs(2));
@@ -903,6 +947,37 @@ fn proxy_kind_pill(kind: ProxyKind, selected: bool) -> El {
         .child(text(kind.label()).font(type_::SECTION).color(fg))
 }
 
+fn turbo_label(enabled: bool, entries: u64) -> String {
+    if enabled {
+        format!("Turbo on ({entries})")
+    } else {
+        "Turbo off".to_string()
+    }
+}
+
+fn turbo_pill(enabled: bool, entries: u64) -> El {
+    let t = tok::theme(true);
+    let bg = if enabled {
+        tok::accent(0, true)
+    } else {
+        t.control_off
+    };
+    let fg = if enabled { Color::WHITE } else { t.text };
+    let label = turbo_label(enabled, entries);
+    el()
+        .key("toggle-turbo")
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .px(12.0).py(6.0)
+        .radius(6.0)
+        .center()
+        .fill(bg)
+        .motion(motion::SNAPPY)
+        .on_press(toggle_turbo)
+        .child(text(label).font(type_::SECTION).color(fg))
+}
+
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(true);
     let mode_mismatch = s.running_mode.is_some_and(|m| m != s.mode);
@@ -1002,7 +1077,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .radius(12.0)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(text("Egress mode").font(type_::LABEL).color(t.text_secondary))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(text("Egress mode").font(type_::LABEL).color(t.text_secondary))
+                .child(turbo_pill(s.turbo_enabled, s.turbo_entries)),
+        )
         .child(mode_row);
 
     if mode_mismatch {
@@ -1344,15 +1426,41 @@ mod tests {
 
     #[test]
     fn parse_ipc_snapshot_reads_state_fields() {
-        let body = r#"{"mode":"tor","failed_hops":3,"backoff_until":2000,"last_rotate_ok":false,"last_rotate_detail":"warp pool reused burned /64"}"#;
+        let body = r#"{"mode":"tor","failed_hops":3,"backoff_until":2000,"last_rotate_ok":false,"last_rotate_detail":"warp pool reused burned /64","turbo_enabled":true,"turbo_entries":42}"#;
         let snap = parse_ipc_snapshot(body);
         assert_eq!(snap.mode, Some(Mode::Tor));
         assert_eq!(snap.failed_hops, 3);
         assert_eq!(snap.backoff_until, 2000);
         assert_eq!(snap.last_rotate_ok, Some(false));
         assert_eq!(snap.last_rotate_detail, "warp pool reused burned /64");
+        assert!(snap.turbo_enabled);
+        assert_eq!(snap.turbo_entries, 42);
         assert_eq!(format_backoff(2090, 2000), Some("1m 30s".to_string()));
         assert_eq!(format_backoff(1900, 2000), None);
+    }
+
+    #[test]
+    fn turbo_pill_renders_off_and_on_labels() {
+        assert_eq!(turbo_label(false, 0), "Turbo off");
+        assert_eq!(turbo_label(true, 17), "Turbo on (17)");
+
+        let env = Env::new(true, 1.0);
+        let mut rt_off = Runtime::new(State::default(), view, (560.0, 500.0), env);
+        rt_off.frame(0.0);
+        assert!(rt_off.find("toggle-turbo").is_some());
+
+        let (tx, ty) = rt_off.find("toggle-turbo").unwrap();
+        rt_off.pointer_down(tx, ty);
+        rt_off.pointer_up(tx, ty);
+        rt_off.frame(1.0 / 60.0);
+        assert!(rt_off.state.logs.back().unwrap().contains("toggling turbo"));
+
+        let mut s_on = State::default();
+        s_on.turbo_enabled = true;
+        s_on.turbo_entries = 17;
+        let mut rt_on = Runtime::new(s_on, view, (560.0, 500.0), Env::new(true, 1.0));
+        rt_on.frame(0.0);
+        assert!(rt_on.find("toggle-turbo").is_some());
     }
 
     #[test]
