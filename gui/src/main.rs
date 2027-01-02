@@ -153,6 +153,8 @@ struct State {
     custom_proxy: String,
     extra_proxy_count: usize,
     custom_type: ProxyKind,
+    refreshing_custom: bool,
+    custom_proxy_count: u64,
     running: bool,
     rotating: bool,
     turbo_enabled: bool,
@@ -179,6 +181,8 @@ impl Default for State {
             custom_proxy: DEFAULT_CUSTOM_PROXY.to_string(),
             extra_proxy_count: 0,
             custom_type: ProxyKind::Socks5,
+            refreshing_custom: false,
+            custom_proxy_count: 0,
             running: false,
             rotating: false,
             turbo_enabled: false,
@@ -395,6 +399,43 @@ fn rotate_ip_now(s: &mut State) {
                     st.last_rotate_ok = Some(false);
                     st.rotation_note = err.clone();
                     st.push_log(format!("[rotate!] {err}"));
+                }
+            }
+            st.status = probe_all();
+        });
+    });
+}
+
+fn refresh_public_list(s: &mut State) {
+    if s.refreshing_custom {
+        return;
+    }
+    if !s.status.ipc {
+        s.push_log("Start services before refreshing list.");
+        return;
+    }
+    s.refreshing_custom = true;
+    let Some(handle) = s.handle.clone() else {
+        s.refreshing_custom = false;
+        return;
+    };
+    std::thread::spawn(move || {
+        let result = ipc_http_request("POST", "/chat/custom/refresh", "{}");
+        handle.update(move |st, _| {
+            st.refreshing_custom = false;
+            match result {
+                Ok(body) => {
+                    let ok = json_bool_field(&body, "ok").unwrap_or(false);
+                    let loaded = json_u64_field(&body, "loaded").unwrap_or(0);
+                    let detail =
+                        json_string_field(&body, "detail").unwrap_or_else(|| body.clone());
+                    if ok && loaded > 0 {
+                        st.custom_proxy_count = loaded;
+                    }
+                    st.push_log(format!("[custom] {detail}"));
+                }
+                Err(err) => {
+                    st.push_log(format!("[custom!] {err}"));
                 }
             }
             st.status = probe_all();
@@ -1111,12 +1152,31 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         );
     }
 
-    let custom_hint = if s.extra_proxy_count > 0 {
+    let custom_hint = if s.custom_proxy_count > 0 {
+        format!("{} live public", s.custom_proxy_count)
+    } else if s.extra_proxy_count > 0 {
         format!("{} + {} Webshare", s.custom_proxy, s.extra_proxy_count)
     } else {
         s.custom_proxy.clone()
     };
     if s.mode == Mode::Custom {
+        let refresh_label = if s.refreshing_custom {
+            "Refreshing..."
+        } else {
+            "Refresh list"
+        };
+        let refresh_public_btn = el()
+            .key("refresh-public")
+            .role("button")
+            .label(refresh_label)
+            .focusable(true)
+            .px(10.0).py(6.0)
+            .radius(6.0)
+            .center()
+            .fill(t.control_off)
+            .motion(motion::SNAPPY)
+            .on_press(refresh_public_list)
+            .child(text(refresh_label).font(type_::SECTION).color(t.text));
         let custom_row = row()
             .w_full()
             .items_center()
@@ -1138,7 +1198,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     .child(proxy_kind_pill(
                         ProxyKind::Http,
                         s.custom_type == ProxyKind::Http,
-                    )),
+                    ))
+                    .child(refresh_public_btn),
             );
         config_card = config_card.child(custom_row);
     }
@@ -1461,6 +1522,22 @@ mod tests {
         let mut rt_on = Runtime::new(s_on, view, (560.0, 500.0), Env::new(true, 1.0));
         rt_on.frame(0.0);
         assert!(rt_on.find("toggle-turbo").is_some());
+    }
+
+    #[test]
+    fn refresh_public_pill_only_visible_in_custom_mode() {
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(State::default(), view, (560.0, 500.0), env);
+        rt.frame(0.0);
+        assert_eq!(rt.state.mode, Mode::Warp);
+        assert!(rt.find("refresh-public").is_none());
+
+        let (x, y) = rt.find("mode-custom").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.mode, Mode::Custom);
+        assert!(rt.find("refresh-public").is_some());
     }
 
     #[test]
