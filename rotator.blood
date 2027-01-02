@@ -317,11 +317,15 @@ priv fn probe_warp_ip_with(bin: str) -> str needs { std.sys.Process } fails { st
 }
 
 priv fn probe_warp_ip() -> str needs { std.sys.Process } {
-    probe_warp_ip_with("curl") catch {
-        std.sys.IoError => probe_warp_ip_with("curl.exe") catch {
-            std.sys.IoError => ""
+    let first = probe_warp_ip_with("curl") catch {
+        std.sys.IoError => {
+            let second = probe_warp_ip_with("curl.exe") catch {
+                std.sys.IoError => return ""
+            }
+            return second
         }
     }
+    first
 }
 
 pub fn ip_changed(old_ip: str, new_ip: str) -> bool {
@@ -485,18 +489,67 @@ pub fn rotate_tor_port(control_port: u64, custom_index: u64) -> RotationResult n
     RotationResult { ok: true, mode: "tor", detail: "tor NEWNYM sent on ${control_port}", custom_index: custom_index }
 }
 
-pub fn rotate_tor(control_port: u64, custom_index: u64) -> RotationResult needs { NetShim } {
-    let first = rotate_tor_port(control_port, custom_index)
-    if first.ok {
-        return first
+pub fn probe_tor_ip(tor_port: u64) -> str needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-q", "-s", "-m", "5", "--noproxy", "",
+        "--socks5-hostname", "127.0.0.1:${tor_port}",
+        "https://api64.ipify.org",
+    ]
+    let .Some(text) = run_curl(args) else {
+        return ""
     }
-    if control_port == 9051 {
+    text.trim().clone()
+}
+
+pub fn is_tor_exit_burned(guard: GuardState, exit_ip: str, now_s: u64) -> bool {
+    if exit_ip.is_empty() {
+        return false
+    }
+    is_exit_burned(guard, ipv6_prefix_64(exit_ip), now_s)
+}
+
+pub fn check_tor_exit_burned(cfg: EgressConfig, mut guard: GuardState, exit_ip: str, now_s: u64, tor_port: u64) -> bool needs { std.sys.Process } {
+    if exit_ip.is_empty() {
+        return false
+    }
+    if is_tor_exit_burned(guard, exit_ip, now_s) {
+        return true
+    }
+    if guard.turbo_enabled {
+        let _ = report_turbo_hit(cfg, mut guard, exit_ip, now_s, tor_port)
+    }
+    false
+}
+
+pub fn rotate_tor(cfg: EgressConfig, control_port: u64, custom_index: u64, mut guard: GuardState, now_s: u64) -> RotationResult needs { NetShim, std.sys.Process } {
+    prune_burned(mut guard, now_s)
+    let first = rotate_tor_port(control_port, custom_index)
+    let used_port = control_port
+    let res = if !first.ok && control_port == 9051 {
         let second = rotate_tor_port(9151, custom_index)
         if second.ok {
-            return second
+            used_port = 9151
+            second
+        } else {
+            first
+        }
+    } else {
+        first
+    }
+    if !res.ok {
+        return res
+    }
+    let tor_socks: u64 = if used_port == 9151 { 9150 } else { 9050 }
+    let new_ip = probe_tor_ip(tor_socks)
+    if !new_ip.is_empty() && check_tor_exit_burned(cfg, mut guard, new_ip, now_s, tor_socks) {
+        return RotationResult {
+            ok: false,
+            mode: "tor",
+            detail: "tor exit reused burned prefix",
+            custom_index: custom_index,
         }
     }
-    first
+    res
 }
 
 pub fn rotate_custom(custom_proxy: str, current_index: u64) -> RotationResult {
@@ -524,7 +577,7 @@ pub fn rotate_egress(cfg: EgressConfig, mut guard: GuardState, now_s: u64) -> Ro
     let custom_index = guard.custom_index
     match cfg.mode {
         .Warp => rotate_warp(cfg, custom_index, mut guard, now_s)
-        .Tor => rotate_tor(9051, custom_index)
+        .Tor => rotate_tor(cfg, 9051, custom_index, mut guard, now_s)
         .Custom => rotate_custom(cfg.custom_proxy, custom_index)
         .Vpn => RotationResult {
             ok: false,
@@ -655,4 +708,18 @@ test "parse_turbo_response_hashes validates entries and ignores malformed input"
     assert parse_turbo_response_hashes("{not-json").is_empty()
     assert parse_turbo_response_hashes("").is_empty()
     assert parse_turbo_response_hashes("{\"ok\":true}").is_empty()
+}
+
+test "tor exit check rejects burned local and turbo prefixes" {
+    let now_s: u64 = 1767312000
+    let s = new_guard_state()
+    s.turbo_enabled = true
+    let ip = "198.51.100.42"
+    let h = turbo_hash_at(ip, now_s)
+    merge_turbo_entries(mut s, [h], turbo_expiry_for_day(now_s), now_s)
+    assert is_tor_exit_burned(s, ip, now_s)
+    assert !is_tor_exit_burned(s, "198.51.100.99", now_s)
+    assert !is_tor_exit_burned(s, "", now_s)
+    mark_burned(mut s, "198.51.100.99", now_s)
+    assert is_tor_exit_burned(s, "198.51.100.99", now_s)
 }
