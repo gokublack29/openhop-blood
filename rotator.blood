@@ -6,6 +6,142 @@ pub const TURBO_MIN_ASK_GAP: u64 = 900
 pub const TURBO_BACKOFF_MIN_S: u64 = 300
 pub const TURBO_BACKOFF_MAX_S: u64 = 7200
 
+priv struct PublicFeed {
+    url: str,
+    default_scheme: str,
+}
+
+priv fn public_proxy_feeds() -> Vec<PublicFeed> {
+    [
+        PublicFeed {
+            url: "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&protocol=socks5",
+            default_scheme: "socks5",
+        },
+        PublicFeed {
+            url: "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&protocol=http",
+            default_scheme: "http",
+        },
+        PublicFeed {
+            url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt",
+            default_scheme: "socks5",
+        },
+        PublicFeed {
+            url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt",
+            default_scheme: "http",
+        },
+        PublicFeed {
+            url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5.txt",
+            default_scheme: "socks5",
+        },
+        PublicFeed {
+            url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS.txt",
+            default_scheme: "http",
+        },
+    ]
+}
+
+pub fn parse_public_proxy_list(raw: str, default_scheme: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let fallback = ascii_lower(default_scheme.trim())
+    for line in raw.lines() {
+        let .Some(entry) = parse_proxy_item(line) else {
+            continue
+        }
+        let host = normalize_host(entry.host)
+        if host.is_empty() || host == "127.0.0.1" || host == "localhost" {
+            continue
+        }
+        if !entry.scheme.is_empty() {
+            let scheme = ascii_lower(entry.scheme.trim())
+            if !scheme.is_empty() {
+                out.push("${scheme}://${host}:${entry.port}")
+            }
+        } else if !fallback.is_empty() {
+            out.push("${fallback}://${host}:${entry.port}")
+        }
+    }
+    out
+}
+
+pub fn dedupe_and_cap_proxies(items: Vec<str>, max_count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_count == 0 {
+        return out
+    }
+    let seen: Map<str, bool> = Map.new()
+    for item in items {
+        if out.len() >= max_count {
+            break
+        }
+        if seen.lookup(item).is_some() {
+            continue
+        }
+        seen.insert(item.clone(), true)
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn format_custom_pool(items: Vec<str>) -> str {
+    std.text.join(items, ",")
+}
+
+pub fn fetch_public_proxy_feed(url: str, default_scheme: str) -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-q", "-s", "-L", "--connect-timeout", "3", "-m", "8",
+        "-A", "openhop-blood/0.1", url.clone(),
+    ]
+    let .Some(raw) = run_curl(args) else {
+        return []
+    }
+    if raw.trim().is_empty() {
+        return []
+    }
+    parse_public_proxy_list(raw, default_scheme)
+}
+
+pub fn probe_public_proxy(proxy_url: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-q", "-s", "--connect-timeout", "2", "-m", "3",
+        "--noproxy", "", "-x", proxy_url.clone(), "-w", "\n%{http_code}",
+        "https://api64.ipify.org",
+    ]
+    let .Some(raw) = run_curl(args) else {
+        return false
+    }
+    if raw.is_empty() {
+        return false
+    }
+    let reply = split_http_status(raw)
+    reply.status >= 200 && reply.status < 300
+}
+
+pub fn refresh_public_proxies(max_probe: u64, target_live: u64) -> Vec<str> needs { std.sys.Process } {
+    let live: Vec<str> = []
+    if max_probe == 0 || target_live == 0 {
+        return live
+    }
+    let all: Vec<str> = []
+    for feed in public_proxy_feeds() {
+        let parsed = fetch_public_proxy_feed(feed.url, feed.default_scheme)
+        for item in parsed {
+            all.push(item.clone())
+        }
+    }
+    let candidates = dedupe_and_cap_proxies(all, MAX_PROXIES)
+    let probed: u64 = 0
+    for candidate in candidates {
+        if probed >= max_probe || live.len() >= target_live {
+            break
+        }
+        probed += 1
+        if probe_public_proxy(candidate) {
+            live.push(candidate.clone())
+        }
+    }
+    live
+}
+
 @derive(std.Eq)
 priv struct CurlHttpReply {
     body: str,
@@ -722,4 +858,48 @@ test "tor exit check rejects burned local and turbo prefixes" {
     assert !is_tor_exit_burned(s, "", now_s)
     mark_burned(mut s, "198.51.100.99", now_s)
     assert is_tor_exit_burned(s, "198.51.100.99", now_s)
+}
+
+test "parse_public_proxy_list normalizes valid entries and filters junk" {
+    let raw = "\n# comment\nSOCKS5://203.0.113.10:1080\nhttp://198.51.100.5:8080\n192.0.2.7:3128\n127.0.0.1:9050\nlocalhost:8080\nLOCALHOST:3128\nnot-a-proxy\nhttps://203.0.113.20:443\n"
+    let parsed = parse_public_proxy_list(raw, "SOCKS5")
+    assert parsed.len() == 4
+    assert parsed[0] == "socks5://203.0.113.10:1080"
+    assert parsed[1] == "http://198.51.100.5:8080"
+    assert parsed[2] == "socks5://192.0.2.7:3128"
+    assert parsed[3] == "http://203.0.113.20:443"
+    assert parse_public_proxy_list("", "http").is_empty()
+}
+
+test "dedupe_and_cap_proxies preserves order and enforces caps" {
+    let items: Vec<str> = [
+        "socks5://203.0.113.1:1080",
+        "http://203.0.113.2:8080",
+        "socks5://203.0.113.1:1080",
+        "socks5://203.0.113.3:1080",
+        "http://203.0.113.4:3128",
+    ]
+    let deduped = dedupe_and_cap_proxies(items, MAX_PROXIES)
+    assert deduped.len() == 4
+    assert deduped[0] == "socks5://203.0.113.1:1080"
+    assert deduped[1] == "http://203.0.113.2:8080"
+    assert deduped[2] == "socks5://203.0.113.3:1080"
+    assert deduped[3] == "http://203.0.113.4:3128"
+    let capped = dedupe_and_cap_proxies(items, 2)
+    assert capped.len() == 2
+    assert capped[0] == "socks5://203.0.113.1:1080"
+    assert capped[1] == "http://203.0.113.2:8080"
+    assert dedupe_and_cap_proxies(items, 0).is_empty()
+    let many: Vec<str> = []
+    for i in 0..(MAX_PROXIES + 10) {
+        many.push("http://198.51.100.1:${i + 1}")
+    }
+    assert dedupe_and_cap_proxies(many, MAX_PROXIES).len() == MAX_PROXIES
+}
+
+test "format_custom_pool joins entries with commas" {
+    assert format_custom_pool([]) == ""
+    assert format_custom_pool(["socks5://203.0.113.1:1080"]) == "socks5://203.0.113.1:1080"
+    let joined = format_custom_pool(["socks5://203.0.113.1:1080", "http://198.51.100.2:8080"])
+    assert joined == "socks5://203.0.113.1:1080,http://198.51.100.2:8080"
 }
